@@ -63,6 +63,7 @@ void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr)
 namespace iosurface {
 // No surface RAM: a surface block call is refused before it reaches the host.
 bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; }
+bool held_for_shared_texture(uint32_t, bool) { return false; }
 }  // namespace iosurface
 namespace shm {
 void* alloc(size_t n) { return calloc(1, n); }
