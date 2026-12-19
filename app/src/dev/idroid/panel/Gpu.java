@@ -239,8 +239,14 @@ final class Gpu {
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
                 if (a.probe != Probe.SERVICES) {
-                    if (device == Device.VISION && visionStereo(c))
-                        Collections.addAll(cmd, "--env", "IDROID_LINEAR_DISPLAY=1");
+                    if (device == Device.VISION) {
+                        if (visionStereo(c))
+                            Collections.addAll(cmd, "--env", "IDROID_LINEAR_DISPLAY=1");
+                        int stageWeight = c.getSharedPreferences("vision", Context.MODE_PRIVATE)
+                                .getInt("render_stage_weight", 0);
+                        if (stageWeight > 0)
+                            Collections.addAll(cmd, "--env", "M2V_RENDER_STAGE_WEIGHT=" + stageWeight);
+                    }
                     Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 }
                 cmd.add(SOCKET);

@@ -1504,7 +1504,7 @@ bool is_protected_daemon(const char* path) {
       "amfid",                "pboard",              "xpcproxy",
       // visionOS core spatial shell & UI.
       "SurfBoard",            "RealityLauncher",     "RealityChrome",    "RealityHUD",
-      "RealityControlCenter", "RealityCoverSheet",
+      "RealityControlCenter", "RealityCoverSheet",   "RealityEnvironment",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
