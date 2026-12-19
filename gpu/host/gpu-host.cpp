@@ -66,6 +66,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+struct IdroidNativeHandle { int version, numFds, numInts, data[0]; };
+extern "C" const IdroidNativeHandle* AHardwareBuffer_getNativeHandle(const AHardwareBuffer* buffer) __attribute__((weak));
+#endif
 #include <chrono>
 #include <ctime>
 #include <atomic>
@@ -417,13 +422,74 @@ class Host {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
+    RvgMemoryRangeFile ram_file = {-1, 0, 0};
+    bool use_dmabuf = false;
     if (surface_ram_bytes) {
+#ifdef __ANDROID__
+      if (const char* env = getenv("IDROID_SURFACE_DMABUF")) {
+        char* endp = nullptr;
+        unsigned long long mib = strtoull(env, &endp, 0);
+        if (mib == 1 && (!endp || *endp == 0)) mib = 192;
+        if (mib >= 32 && mib <= 512 && AHardwareBuffer_getNativeHandle) {
+          uint64_t bytes = mib << 20;
+          AHardwareBuffer_Desc desc = {};
+          desc.width = static_cast<uint32_t>(bytes);
+          desc.height = 1;
+          desc.layers = 1;
+          desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+          desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                       AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                       AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+          AHardwareBuffer* ahb = nullptr;
+          int ar = AHardwareBuffer_allocate(&desc, &ahb);
+          if (ar == 0 && ahb) {
+            const IdroidNativeHandle* nh = AHardwareBuffer_getNativeHandle(ahb);
+            if (nh && nh->numFds >= 1 && nh->data[0] >= 0) {
+              int dfd = dup(nh->data[0]);
+              void* dm = (dfd >= 0) ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0) : MAP_FAILED;
+              if (dm != MAP_FAILED) {
+                ram_ahb_ = ahb;
+                ram_fd_ = dfd;
+                surface_ram_bytes = bytes;
+                ram_host_ = dm;
+                ram_size_ = bytes;
+                ram_range.physical_address = kSurfaceRamBase;
+                ram_range.physical_length = bytes;
+                ram_range.host_address = dm;
+                ram_file.fd = dfd;
+                ram_file.flags = 0;
+                ram_file.offset = 0;
+                use_dmabuf = true;
+                char spec[128];
+                snprintf(spec, sizeof spec, "%d:%llx:%llu", dfd,
+                         (unsigned long long)(uintptr_t)dm, (unsigned long long)bytes);
+                setenv("IDROID_SURFACE_DMABUF_MAP", spec, 1);
+                say("surfaces: AHardwareBuffer dma-buf backing (%llu MiB, fd=%d, host=%p)",
+                    (unsigned long long)mib, dfd, dm);
+              } else {
+                say("surfaces: AHB dmabuf mmap failed (%s), falling back to memfd", strerror(errno));
+                if (dfd >= 0) close(dfd);
+                AHardwareBuffer_release(ahb);
+              }
+            } else {
+              say("surfaces: AHB dmabuf has no fd, falling back to memfd");
+              AHardwareBuffer_release(ahb);
+            }
+          } else {
+            say("surfaces: AHB dmabuf alloc %llu MiB failed (%d), falling back to memfd",
+                (unsigned long long)mib, ar);
+          }
+        }
+      }
+#endif
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
       // mapped here for the device, for as long as the process lives.
-      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
-      void* at = MAP_FAILED;
-      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
-        at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      void* at = use_dmabuf ? ram_host_ : MAP_FAILED;
+      if (!use_dmabuf) {
+        ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+        if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
+          at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      }
       if (at == MAP_FAILED) {
         say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
             strerror(errno));
@@ -454,10 +520,19 @@ class Host {
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
-    if (ram_size_) config.memory_map = &ram_map;
+    if (ram_size_) {
+      config.memory_map = &ram_map;
+      if (use_dmabuf) config.memory_files = &ram_file;
+    }
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u)", status);
+      if (ram_host_ && ram_size_) { munmap(ram_host_, ram_size_); ram_host_ = nullptr; ram_size_ = 0; }
+      if (ram_fd_ >= 0) { close(ram_fd_); ram_fd_ = -1; }
+#ifdef __ANDROID__
+      if (ram_ahb_) { AHardwareBuffer_release(static_cast<AHardwareBuffer*>(ram_ahb_)); ram_ahb_ = nullptr; }
+      unsetenv("IDROID_SURFACE_DMABUF_MAP");
+#endif
       return false;
     }
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
@@ -4175,6 +4250,7 @@ class Host {
   uint64_t display_consumed_ = 0;              // the service thread's count of that ring
 
   int ram_fd_ = -1;        // the surface RAM's file
+  void* ram_ahb_ = nullptr;
   void* ram_host_ = nullptr;
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;

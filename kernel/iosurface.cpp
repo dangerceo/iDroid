@@ -853,6 +853,71 @@ std::atomic<uint32_t>* word(uint64_t base, uint64_t off) {
 
 std::atomic<uint32_t>* word(const Local& l, uint64_t off) { return word(l.addr, off); }
 
+// Android dma-buf mmaps (AHardwareBuffer FORMAT_BLOB on Qualcomm SM8150) are MT_NORMAL_NC,
+// where ARMv8.1 LSE atomics (LDADD/CAS via -moutline-atomics) fault with SIGBUS while
+// ARMv8.0 LL/SC (ldaxr/stlxr) succeeds cross-process.
+static inline uint32_t state_fetch_add32(uint64_t addr, uint32_t delta) {
+#if defined(__aarch64__)
+  uint32_t old, val, st;
+  auto* ptr = reinterpret_cast<uint32_t*>(addr);
+  asm volatile(
+      "1: ldaxr %w0, [%3]\n"
+      "   add   %w1, %w0, %w4\n"
+      "   stlxr %w2, %w1, [%3]\n"
+      "   cbnz  %w2, 1b\n"
+      : "=&r"(old), "=&r"(val), "=&r"(st)
+      : "r"(ptr), "r"(delta)
+      : "memory");
+  return old;
+#else
+  return reinterpret_cast<std::atomic<uint32_t>*>(addr)->fetch_add(delta);
+#endif
+}
+
+static inline uint64_t state_fetch_add64(uint64_t addr, uint64_t delta) {
+#if defined(__aarch64__)
+  uint64_t old, val;
+  uint32_t st;
+  auto* ptr = reinterpret_cast<uint64_t*>(addr);
+  asm volatile(
+      "1: ldaxr %0, [%3]\n"
+      "   add   %1, %0, %4\n"
+      "   stlxr %w2, %1, [%3]\n"
+      "   cbnz  %w2, 1b\n"
+      : "=&r"(old), "=&r"(val), "=&r"(st)
+      : "r"(ptr), "r"(delta)
+      : "memory");
+  return old;
+#else
+  return reinterpret_cast<std::atomic<uint64_t>*>(addr)->fetch_add(delta);
+#endif
+}
+
+static inline void state_dec_nz64(uint64_t addr) {
+#if defined(__aarch64__)
+  uint64_t cur, val;
+  uint32_t st;
+  auto* ptr = reinterpret_cast<uint64_t*>(addr);
+  asm volatile(
+      "1: ldaxr %0, [%3]\n"
+      "   cbz   %0, 2f\n"
+      "   sub   %1, %0, #1\n"
+      "   stlxr %w2, %1, [%3]\n"
+      "   cbnz  %w2, 1b\n"
+      "   b     3f\n"
+      "2: clrex\n"
+      "3:\n"
+      : "=&r"(cur), "=&r"(val), "=&r"(st)
+      : "r"(ptr)
+      : "memory");
+#else
+  auto* n = reinterpret_cast<std::atomic<uint64_t>*>(addr);
+  uint64_t cur = n->load(std::memory_order_acquire);
+  while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {}
+#endif
+}
+
 shm::Lock& kv_lock_for(uint32_t id) {
   return g->kv_locks[id & (kKvLockStripes - 1)].lock;
 }
@@ -1488,13 +1553,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
       if (index == 0) {
-        n->fetch_add(1);
+        state_fetch_add64(l.addr + kStUseCount, 1);
       } else {
-        uint64_t cur = n->load(std::memory_order_acquire);
-        while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {}
+        state_dec_nz64(l.addr + kStUseCount);
       }
       return 0;
     }
@@ -1505,7 +1567,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      uint32_t seed = (index == 3 && !read_only) ? state_fetch_add32(l.addr + kStSeed, 1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
@@ -1602,7 +1664,7 @@ void cpu_writes(uint32_t id) {
   Local l;
   if (!local(id, &l)) return;
   if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
-  word(l, kStSeed)->fetch_add(1);
+  state_fetch_add32(l.addr + kStSeed, 1);
 }
 
 }  // namespace idroid::iosurface

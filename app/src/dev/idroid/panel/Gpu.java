@@ -246,6 +246,10 @@ final class Gpu {
                                 .getInt("render_stage_weight", 0);
                         if (stageWeight > 0)
                             Collections.addAll(cmd, "--env", "M2V_RENDER_STAGE_WEIGHT=" + stageWeight);
+                        int dmabufMib = c.getSharedPreferences("vision", Context.MODE_PRIVATE)
+                                .getInt("surface_dmabuf_mib", 0);
+                        if (dmabufMib > 0)
+                            Collections.addAll(cmd, "--env", "IDROID_SURFACE_DMABUF=" + dmabufMib);
                     }
                     Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 }

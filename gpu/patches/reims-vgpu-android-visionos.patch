@@ -78,3 +78,151 @@ index fdfa4b2..75101b8 100644
  const MEMORY_MOST: u64 = 3 << 30;
  
  /// The longest a helper may run: 10 minutes.
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0000000..0000000 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -26,6 +26,6 @@ pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
+ /// settle).
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+-mod files;
++pub(crate) mod files;
+ #[cfg(unix)]
+ mod home;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 0000000..0000000 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1776,6 +1776,14 @@ fn new_buffer_over_host_memory(
+             }
+             // A read-only buffer with no pin kept lies over a copy of its own, which drops the
+             // GPU's writes ("Read-only memory").
++            #[cfg(target_os = "android")]
++            let mapping = (!o.read_only).then(|| {
++                device
++                    .known_blocks()
++                    .mapping(first, length)
++                    .or_else(|| shared_surface_dmabuf(device, sel, first, length))
++            });
++            #[cfg(not(target_os = "android"))]
+             let mapping = (!o.read_only).then(|| device.known_blocks().mapping(first, length));
+             match mapping.flatten() {
+                 Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
+@@ -8860,5 +8868,103 @@ fn free_test_alloc(memory: *mut u8, layout: Layout) {
+         );
+         // SAFETY: deallocator ran; matches `alloc_zeroed`.
+         unsafe { std::alloc::dealloc(memory, layout) };
++    }
++}
++
++#[cfg(target_os = "android")]
++fn surface_dmabuf_spec() -> Option<(i32, u64, u64, u64, u64)> {
++    let raw = std::env::var("IDROID_SURFACE_DMABUF_MAP").ok()?;
++    let mut it = raw.split(':');
++    let fd: i32 = it.next()?.parse().ok()?;
++    let base = u64::from_str_radix(it.next()?, 16).ok()?;
++    let size: u64 = it.next()?.parse().ok()?;
++    if fd < 0 || size == 0 {
++        return None;
++    }
++    let mut st: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstat(fd, &mut st) } != 0 {
++        return None;
++    }
++    Some((fd, base, size, st.st_dev as u64, st.st_ino as u64))
++}
++
++#[cfg(target_os = "android")]
++fn shared_surface_dmabuf(
++    device: &RtObj<RtDevice>,
++    sel: &'static str,
++    first: HostPtr,
++    len: u64,
++) -> Option<(rt::Block, u64)> {
++    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
++    let (fd, base, size, dev, ino) = surface_dmabuf_spec()?;
++    let start = first.addr().to_u64();
++    let end = start.checked_add(len)?;
++    let file_offset = if start >= base && end <= base.saturating_add(size) {
++        start - base
++    } else {
++        let pieces = crate::os::files::pieces(start, len)?;
++        let first_piece = pieces.first()?;
++        let base_off = first_piece.backing.offset;
++        let mut cursor = len;
++        let mut expected = base_off;
++        for pc in &pieces {
++            let mut pst: libc::stat = unsafe { std::mem::zeroed() };
++            if unsafe { libc::fstat(pc.backing.file.as_raw_fd(), &mut pst) } != 0 {
++                return None;
++            }
++            if pst.st_dev as u64 != dev || pst.st_ino as u64 != ino || pc.backing.offset != expected {
++                return None;
++            }
++            expected = expected.checked_add(pc.length)?;
++            cursor = cursor.checked_sub(pc.length)?;
++        }
++        if cursor != 0 || expected > size {
++            return None;
++        }
++        base_off
++    };
++    let known = device.known_blocks();
++    if let Some((block, _)) = known.mapping(HostPtr::from_addr(base.to_usize()), size) {
++        return Some((block, file_offset));
+     }
++    let dup_fd = unsafe { libc::dup(fd) };
++    if dup_fd < 0 {
++        return None;
++    }
++    let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
++    let mapped = known.mapped.clone();
++    let id = Arc::new(OnceLock::new());
++    let id_rel = Arc::clone(&id);
++    let mapped_rel = mapped.clone();
++    let release = Box::new(move || {
++        if let Some(&bid) = id_rel.get() {
++            mapped_rel.0.lock().remove(&bid);
++            super::diag::import_released(bid);
++        }
++    });
++    match device.rt().import_dma_buf(owned, size, Some(release)) {
++        Ok((block, mt)) => {
++            let _ = id.set(block.id);
++            mapped.0.lock().insert(block.id, base);
++            let _ = known.know(block.clone());
++            imports_rise();
++            super::diag::imported(&block, sel);
++            let codes = crate::answer::making().unwrap_or(IMPORTS_UNNAMED);
++            crate::answer::count_kind(IMPORTS_DMA_BUF);
++            crate::answer::count_made(codes);
++            super::diag::import_path(codes.made, ImportPath::DmaBuf, size);
++            log::info!(
++                target: "reims_vgpu::vulkan",
++                "imported shared AHB surface dma-buf: size={size:#x} mt={mt} base={base:#x} first_sel={sel}"
++            );
++            Some((block, file_offset))
++        }
++        Err(err) => {
++            log::warn!(
++                target: "reims_vgpu::vulkan",
++                "shared AHB surface dma-buf import refused ({sel}): {err:?}"
++            );
++            None
++        }
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 0000000..0000000 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -10467,7 +10467,7 @@ impl<P: Platform> SurfaceCaches<P> {
+     ) -> Option<Result<Option<Held<P::Texture>>, &'static str>> {
+         let maker = self.in_place_maker.get()?;
+         let narrowed = TextureDesc {
+-            usage: ask.usage,
++            usage: if ask.usage != 0 { ask.usage | 0x1 } else { 0 },
+             ..*desc
+         };
+         let (source, pages) = {
