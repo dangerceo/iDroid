@@ -4,6 +4,7 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>

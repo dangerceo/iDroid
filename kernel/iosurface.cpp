@@ -339,10 +339,10 @@ bool oss_parse_creation_properties(const uint8_t* buf, size_t len, std::vector<K
   memcpy(&magic, buf, 4);
   if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
   size_t off = 4;
-  std::vector<OssVal> objs;
+  OssDecode state;
   OssVal root;
   bool root_end = false;
-  if (!oss_decode_one(buf, len, off, 0, objs, root, &root_end)) return false;
+  if (!oss_decode_one(buf, len, off, 0, state, root, &root_end)) return false;
   const OssVal* dict = nullptr;
   if (root.type == 1) {
     dict = &root;

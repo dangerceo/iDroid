@@ -827,7 +827,7 @@ var visionCodePatches = []codePatch{
 	{addr: 0x1817E90E4,
 		expect: []uint32{0x340000E0, 0xAA1403E0, 0x95A12D71, 0xAA1403E0},
 		words:  []uint32{0x350000E0, 0xAA1403E0, branch(0x1817E90EC, 0x1817F169C) | 0x80000000, branch(0x1817E90F0, 0x1817E9100)},
-		keep:   true},
+		},
 	// ARKitCore ARPosePredictor (dyld_shared_cache_arm64e.69): without Bora SLAM hardware,
 	// self->_predictorImpl (ivar #0xa4c) stays NULL while self->_isInitialized (#0xa40) is set
 	// to 1, causing ARPosePredictorUpdateStates (0x2b662850c) and _getImpl (0x2b675d034) to

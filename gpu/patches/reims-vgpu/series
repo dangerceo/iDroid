@@ -54,4 +54,3 @@ Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
 graphics-show-a-present-once-its-writers-are-submitt.patch
 Texture-descriptor-checks-name-the-texture-type-only.patch
 copied-cache-clean-chunks-in-CPU-base-when-Shared-re.patch
-bundle-drop-separate-stencil-when-depth-format-differs.patch
