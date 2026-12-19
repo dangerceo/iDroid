@@ -1,3 +1,16 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8b393dd..e7d0c77 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2553,7 +2553,7 @@ impl RenderCompiled {
+         if let Some(weight) = heaviest.filter(|&weight| weight > crate::stage::bound()) {
+             core.counters.render_past_kernel_bound(weight);
+         }
+-        if let Some(weight) = heaviest.filter(|&weight| weight > crate::stage::RENDER_STAGE_WEIGHT)
++        if let Some(weight) = heaviest.filter(|&weight| weight > crate::stage::render_stage_weight())
+         {
+             return Err(Error::Unsupported(Gap::StageSize {
+                 weight,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
 index efd2b98..009ca11 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
@@ -22,19 +35,51 @@ index efd2b98..009ca11 100644
              self.dirty |= DEPTH;
          }
 diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
-index 04ca374..2dc8a8f 100644
+index 04ca374..d3f0dfa 100644
 --- a/crates/metal2vulkan-runtime/src/stage.rs
 +++ b/crates/metal2vulkan-runtime/src/stage.rs
-@@ -252,6 +252,9 @@ pub(crate) fn bound() -> u64 {
+@@ -252,7 +252,23 @@ pub(crate) fn bound() -> u64 {
  /// stage of a real program, of entry weight 35,063 beside a vertex stage of 431 (39,424 as
  /// lavapipe's profile weighs it), grew the process by 316 MiB in 3.8 s on ANV (Mesa 26.2.6, the
  /// Iris Xe of RPL-P); no render stage between 39,424 and this weight is measured.
+-pub(crate) const RENDER_STAGE_WEIGHT: u64 = 99_109;
 +#[cfg(target_os = "android")]
-+pub(crate) const RENDER_STAGE_WEIGHT: u64 = metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT;
++const DEFAULT_RENDER_STAGE_WEIGHT: u64 = metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT;
 +#[cfg(not(target_os = "android"))]
- pub(crate) const RENDER_STAGE_WEIGHT: u64 = 99_109;
++const DEFAULT_RENDER_STAGE_WEIGHT: u64 = 99_109;
++
++/// The effective render-stage weight bound (`M2V_RENDER_STAGE_WEIGHT` overrides the default,
++/// e.g. `99109` on Android devices with enough RAM to populate the pipeline cache once).
++pub(crate) fn render_stage_weight() -> u64 {
++    static BOUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *BOUND.get_or_init(|| {
++        std::env::var("M2V_RENDER_STAGE_WEIGHT")
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++            .filter(|&v| v > 0)
++            .unwrap_or(DEFAULT_RENDER_STAGE_WEIGHT)
++    })
++}
  
  /// The stage bound a device test sets; none where zero ([`bound`]).
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 4aec089..d6ca692 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -89,6 +89,12 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/floor.rs",
+         "*SMALL.get_or_init(|| std::env::var_os(\"M2V_SMALL_FLOOR\").is_some())",
+     ),
++    // Opt-in render-stage weight override for devices with enough RAM to compile larger stages
++    // into VkPipelineCache (e.g. fsRealityPbr / fsVideoColorPlayback on Android).
++    (
++        "metal2vulkan-runtime/src/stage.rs",
++        "std::env::var(\"M2V_RENDER_STAGE_WEIGHT\")",
++    ),
+     // Diagnostics only: samples GPU timestamps without choosing a rendering path.
+     (
+         "metal2vulkan-runtime/src/pass_trace.rs",
 diff --git a/crates/metal2vulkan/src/device/subgroup.rs b/crates/metal2vulkan/src/device/subgroup.rs
 index 0b91346..b389e72 100644
 --- a/crates/metal2vulkan/src/device/subgroup.rs
