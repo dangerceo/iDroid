@@ -806,11 +806,102 @@ var macCodePatches = []codePatch{
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
+// visionOS 27.2.1 (24N124, RealityDevice14,1): Polaris's PLSSettings enables AppleMSG
+// hardware frame-sync (MSGController) when MGGetProductType() hashes to RealityDevice14,1.
+// Without Bora/MSG IOKit services, returning 0 from -[PLSSettings doesProductTypeSupportMSG]
+// and -[PLSSettings msgDeviceCount] takes Polaris's built-in non-MSG orchestrator path.
+var visionCodePatches = []codePatch{
+	{addr: 0x25A636204, expect: []uint32{0xB00D8DC8, 0xF945C108}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x25A636280, expect: []uint32{0xD503237F, 0xA9BF7BFD}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x25A5EBE18, expect: []uint32{0xB40000C8}, words: []uint32{branch(0x25A5EBE18, 0x25A5EBE30)}},
+	{addr: 0x1D70EF03C, expect: []uint32{0xF9401FF6}, words: []uint32{branch(0x1D70EF03C, 0x1D70EF028)}},
+	{addr: 0x1D439E130, expect: []uint32{0x94F50D9C, 0xAA0003F7}, words: []uint32{0xA9007F1F, branch(0x1D439E134, 0x1D439E1D4)}},
+	{addr: 0x1D4298448, expect: []uint32{0xD503237F, 0xD10143FF}, words: []uint32{0xA9007D1F, 0xD65F03C0}},
+	{addr: 0x25A8521A4, expect: []uint32{0xD503237F, 0xA9BB6FFC}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x25A852E84, expect: []uint32{0xD503237F, 0xD105C3FF, 0xA9116FFC, 0xA91267FA, 0xA9135FF8}, words: []uint32{0xD53BE048, 0xB4000043, 0xF9000068, 0x52800000, 0xD65F03C0}},
+	{addr: 0x1B7AAAEC0, expect: []uint32{0xD503237F, 0xD10103FF}, words: []uint32{0x52800000, 0xD65F03C0}},
+	// SurfBoardFramework ApplicationDidFinishLaunching (dyld_shared_cache_arm64e.01):
+	// when kern.hv_vmm_present == 1 (SFBIsPhysicalHardware returns w0 == 0), acquire
+	// SurfBoard's built-in simulated user-presence assertion (-[SFBMainController
+	// _toggleSimulatedUserPresence] at 0x1817F169C) so the headset starts donned/unblanked.
+	{addr: 0x1817E90E4,
+		expect: []uint32{0x340000E0, 0xAA1403E0, 0x95A12D71, 0xAA1403E0},
+		words:  []uint32{0x350000E0, 0xAA1403E0, branch(0x1817E90EC, 0x1817F169C) | 0x80000000, branch(0x1817E90F0, 0x1817E9100)},
+		keep:   true},
+	// ARKitCore ARPosePredictor (dyld_shared_cache_arm64e.69): without Bora SLAM hardware,
+	// self->_predictorImpl (ivar #0xa4c) stays NULL while self->_isInitialized (#0xa40) is set
+	// to 1, causing ARPosePredictorUpdateStates (0x2b662850c) and _getImpl (0x2b675d034) to
+	// dereference NULL + 0x120 inside backboardd's RealitySimulation loop. Point _getImpl and
+	// the flag setter at self's embedded PosePredictorImpl storage (ivar #0xa50), make
+	// updateStates a no-op, and return 0 from _isReady (0x2b675d04c) so RealitySimulation uses
+	// its built-in head-locked fallback pose ([pose makeHeadLocked]).
+	{addr: 0x2B662850C, expect: []uint32{0xD503237F, 0xD10103FF}, words: []uint32{0xD65F03C0, 0xD503201F}},
+	{addr: 0x2B666E6A4, expect: []uint32{0xB98A4D08, 0x8B080008, 0xF9400108}, words: []uint32{0xB98A5108, 0x8B080008, 0xD503201F}},
+	{addr: 0x2B675D03C, expect: []uint32{0xB98A4D08, 0x8B080008, 0xF9400100}, words: []uint32{0xB98A5108, 0x8B080000, 0xD503201F}},
+	{addr: 0x2B675D04C, expect: []uint32{0xB40000E0, 0xB00D8AE8}, words: []uint32{0x52800000, 0xD65F03C0}},
+	// UserExperienceControl (dyld_shared_cache_arm64e.65): without userexperiencemanagerd,
+	// polarisd's expert-session registration gets an empty result ([sp, #0xd0] == 0) and
+	// jumps to 0x2a50b5d98 (abort_with_reason "Failed to register expert session"). Branch
+	// both abort blocks to the normal stack-cleanup epilogue at 0x2a50b5d28 so polarisd stays
+	// alive for audiomxd and biometrickitd without respawn-looping.
+	{addr: 0x2A50B5D80, expect: []uint32{0xD0000162}, words: []uint32{branch(0x2A50B5D80, 0x2A50B5D28)}},
+	{addr: 0x2A50B5D98, expect: []uint32{0xD0000162}, words: []uint32{branch(0x2A50B5D98, 0x2A50B5D28)}},
+	{addr: 0x25A636420, expect: []uint32{0xB4000768}, words: []uint32{branch(0x25A636420, 0x25A63650C)}},
+	{addr: 0x2A50AE470, expect: []uint32{0xD503237F, 0xA9BF7BFD}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x2A50AE97C, expect: []uint32{0xD503237F, 0xD100C3FF}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x2A50AEA2C, expect: []uint32{0xD503237F, 0xD102C3FF}, words: []uint32{0x52800000, 0xD65F03C0}},
+	{addr: 0x2A50AECFC, expect: []uint32{0xD503237F, 0xD10183FF}, words: []uint32{0x52800000, 0xD65F03C0}},
+	// SurfBoardFramework (dyld_shared_cache_arm64e.01): without on-head proximity sensors,
+	// BKHumanPresenceHIDEventProcessor posts presence-lost ~1s after unblank, auto-locking
+	// into SFBLockScreenLayout and putting up "SurfBoard Display Blank" (priority INT_MAX).
+	// Keep simulated presence latched, ignore presence-lost / user-inactive timers, and keep
+	// display assertions permanently active (w21=1), un-dimmed (w22=0), and unobscured (w23=0).
+	{addr: 0x181642DD8, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+	{addr: 0x181643020, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+	{addr: 0x1816561F0, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+	{addr: 0x18191C794, expect: []uint32{0xB4000C00}, words: []uint32{0xD65F03C0}},
+	{addr: 0x181655154, expect: []uint32{0x34000940}, words: []uint32{0xD503201F}},
+	{addr: 0x181655178, expect: []uint32{0xAA0003F5}, words: []uint32{0x52800035}},
+	{addr: 0x1816551A0, expect: []uint32{0xAA0003F6}, words: []uint32{0x52800016}},
+	{addr: 0x1816551C8, expect: []uint32{0xAA0003F7}, words: []uint32{0x52800017}},
+	{addr: 0x18191BCE0, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+	{addr: 0x18191BE00, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+	// RealitySimulation.framework (dyld_shared_cache_arm64e.50): keep backboardd's renderer on
+	// hardware compositing (kern.hv_vmm_present == 0) while enabling RSSyntheticNaturalInputDriver
+	// + RSDigitizerInput (RSDigitizerToGazeConverter + RSDigitizerToHandConverter) so touchscreen
+	// and Gear VR gaze-raycasted digitizer touches drive live 3D HMD gaze + hand pinch in NIS.
+	{addr: 0x25F250AE4, expect: []uint32{0x97FFC6E7}, words: []uint32{0x52800000}},
+	{addr: 0x25F250B44, expect: []uint32{0x97FFC6CF}, words: []uint32{0x52800000}},
+	{addr: 0x25F1AF718, expect: []uint32{0x94024BDA}, words: []uint32{0x52800000}},
+	{addr: 0x25F1AF8B0, expect: []uint32{0x94024B74}, words: []uint32{0x52800000}},
+	{addr: 0x25F17855C, expect: []uint32{0x94032849}, words: []uint32{0x52800000}},
+	{addr: 0x25F1E4540, expect: []uint32{0x94017850}, words: []uint32{0x52800000}},
+	{addr: 0x25F1E4884, expect: []uint32{0x9401777F}, words: []uint32{0x52800000}},
+	{addr: 0x25F251CA8, expect: []uint32{0x97FFC276}, words: []uint32{0x52800000}}, // RSSimulatedHeadset[m4]
+	{addr: 0x25F26A338, expect: []uint32{0x97FF60D2}, words: []uint32{0x52800000}}, // RSInputProvider[m0]
+	{addr: 0x25F1FAA38, expect: []uint32{0x94011F12}, words: []uint32{0x52800000}}, // RSPointerInputProvider[m8]
+	{addr: 0x25F17D97C, expect: []uint32{0x94031341}, words: []uint32{0x52800000}}, // RSHostedEntityInteractionObserver[m2]
+	{addr: 0x25F198D98, expect: []uint32{0x9402A63A}, words: []uint32{0x52800000}}, // RSPlacementServer[m73]
+	{addr: 0x25F2618B8, expect: []uint32{0x97FF8372}, words: []uint32{0x52800000}}, // RSPlacementServer[m2]
+	{addr: 0x25F2618E8, expect: []uint32{0x97FF8366}, words: []uint32{0x52800000}}, // RSPlacementServer[m2]
+	{addr: 0x25F1DDA34, expect: []uint32{0x94019313}, words: []uint32{0x52800000}}, // RSScenePlacementManager[m1]
+	{addr: 0x25F1E2CC4, expect: []uint32{0x94017E6F}, words: []uint32{0x52800000}}, // RSScenePlacementManager[m18]
+	{addr: 0x25F26D194, expect: []uint32{0x97FF553B}, words: []uint32{0x52800000}}, // RSSharedSimulationHost[m33]
+	{addr: 0x25F26D1A8, expect: []uint32{0x97FF5536}, words: []uint32{0x52800000}}, // RSSharedSimulationHost[m33]
+	{addr: 0x25F2780F8, expect: []uint32{0x97FF2962}, words: []uint32{0x52800000}}, // RSSharedSimulationHost[m102]
+	{addr: 0x25F2789F0, expect: []uint32{0x97FF2724}, words: []uint32{0x52800000}}, // RSSharedSimulationHost[m102]
+	{addr: 0x25F25C1C4, expect: []uint32{0x97FF992F}, words: []uint32{0x52800000}}, // RSHeadsetFactory: create RSSimulatedHeadset instead of ARCGazeInputProvider
+	{addr: 0x25F207804, expect: []uint32{0x9400EB9F}, words: []uint32{0x52800000}}, // RSGazeEnrollmentManager: simulated gaze calibrated (#0x14b = 1)
+	{addr: 0x25F20A8D4, expect: []uint32{0x9400DF6B}, words: []uint32{0x52800000}}, // RSGazeEnrollmentManager: skip hw gaze stale timeout
+	{addr: 0x25F20C4A8, expect: []uint32{0x9400D876}, words: []uint32{0x52800000}}, // RSGazeEnrollmentManager: skip hw calibration monitor
+}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	"d988ee54d97735d7b68a9a4ee133d0d0": visionCodePatches, // visionOS 27.2.1 (24N124)
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
@@ -1359,8 +1450,9 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
+	watchCachePatchVersion  = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion  = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
+	visionCachePatchVersion = "vision-12\n" // visionOS 27.2.1 (24N124)
 )
 
 func refreshCachePatches(root string) error {
@@ -1370,6 +1462,8 @@ func refreshCachePatches(root string) error {
 	version := phoneCachePatchVersion
 	if isWatch(root) {
 		version = watchCachePatchVersion
+	} else if isVision(root) {
+		version = visionCachePatchVersion
 	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
@@ -1394,6 +1488,98 @@ func refreshCachePatches(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(version))
+}
+
+// On visionOS 27.2.1 (24N124), patch /usr/libexec/wakeboardd in place:
+//   - +0xBEE28 (_get_hmd_type_from_product_type): return 2 (V201 built-in IOMobileFramebuffer +
+//     60 Hz vsync HMD compositor) instead of BoraHMD DCP hardware pipes.
+//   - +0xB8704, +0xB8798, +0xB87B0 (_rt_gpu_shared_event_{init,get_signaled_value,
+//     set_signaled_value}): store the retained MTLSharedEvent (RgfxSharedEvent, which implements
+//     signaledValue, setSignaledValue:, and waitUntilSignaledValue:timeoutMS:) in ev->ios_event
+//     (+0x8) and dispatch through _objc_msgSend instead of IOSurfaceSharedEvent's raw IMP on nil.
+//   - +0x47830 (_rt_hmd_fill_descriptor_layer): force layer alpha to 1.0 (fmov s0, #1.0) so
+//     SurfBoard / RTSwapchain.alpha being 0.0 without Bora hardware never zeroes out active layers.
+//   - +0x4F5D8 (_rt_monocular_composite_encode_and_commit): write layer[w26].alpha instead of
+//     indexing table 0x1000d6360 (layer[4].alpha) for [x19, #0x85], matching [[texture(0)]].
+func patchVisionBinaries(root string) error {
+	if !isVision(root) {
+		return nil
+	}
+	p := filepath.Join(root, "usr/libexec/wakeboardd")
+	b, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	type binPatch struct {
+		off    int
+		expect []uint32
+		words  []uint32
+	}
+	patches := []binPatch{
+		{
+			off:    0xBEE28,
+			expect: []uint32{0xD0000328, 0xF943A908},
+			words:  []uint32{0x52800040, 0xD65F03C0},
+		},
+		{
+			off:    0xB8704,
+			expect: []uint32{0xAA1403E0, 0x94006526, 0xAA0003F5, 0xB0000328},
+			words:  []uint32{0xAA1403E0, 0x9400574C, 0xAA0003F6, 0x1400000B},
+		},
+		{
+			off:    0xB8798,
+			expect: []uint32{0x90000368, 0xF9439502, 0xF9400400, 0xD0000348, 0xF9405101, 0xD61F085F},
+			words:  []uint32{0xF9400400, 0xD0000348, 0xF9405101, 0x14005B49, 0xD503201F, 0xD503201F},
+		},
+		{
+			off:    0xB87B0,
+			expect: []uint32{0xAA0103E2, 0x90000368, 0xF9439903, 0xF9400400, 0xD0000348, 0xF9405501, 0xD61F087F},
+			words:  []uint32{0xAA0103E2, 0xF9400400, 0xD0000348, 0xF9405501, 0x14005B42, 0xD503201F, 0xD503201F},
+		},
+		{
+			off:    0x47830,
+			expect: []uint32{0x1E200900},
+			words:  []uint32{0x1E2E1000},
+		},
+		{
+			off:    0x4F5D8,
+			expect: []uint32{0xF0000428, 0x910D8108, 0xB8777908},
+			words:  []uint32{0x2A1A03E8, 0xD503201F, 0xD503201F},
+		},
+	}
+	changed := false
+	for _, pt := range patches {
+		end := pt.off + len(pt.words)*4
+		if len(b) < end {
+			return fmt.Errorf("wakeboardd too short (%d bytes) for +%#x", len(b), pt.off)
+		}
+		done := true
+		for i, w := range pt.words {
+			if le.Uint32(b[pt.off+i*4:]) != w {
+				done = false
+				break
+			}
+		}
+		if done {
+			continue
+		}
+		for i, exp := range pt.expect {
+			if have := le.Uint32(b[pt.off+i*4:]); have != exp {
+				return fmt.Errorf("wakeboardd +%#x: unexpected word %#08x (want %#08x)", pt.off+i*4, have, exp)
+			}
+		}
+		for i, w := range pt.words {
+			le.PutUint32(b[pt.off+i*4:], w)
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return writeFileAtomicMode(p, b, 0o755)
 }
 
 // The images that have PACGA (iOS 27.2.1's: 732 of them).

@@ -152,6 +152,7 @@ final class AudioLink {
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
         int attempt = 0;
+        boolean waitingLogged = false;
         while (running) {
             AudioTrack track = null;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -159,6 +160,7 @@ final class AudioLink {
                     if (!running) break;
                     socket = s;
                 }
+                if (waitingLogged) { waitingLogged = false; Log.i(TAG, "audio link connected"); }
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
@@ -361,7 +363,10 @@ final class AudioLink {
                     carry = rem;
                 }
             } catch (IOException | RuntimeException e) {
-                if (running) Log.d(TAG, "audio link reconnect", e);
+                if (running && !waitingLogged) {
+                    waitingLogged = true;
+                    Log.i(TAG, "audio link waiting for " + path + " (" + e.getMessage() + ")");
+                }
             } finally {
                 latencyMs = 0;
                 synchronized (this) {

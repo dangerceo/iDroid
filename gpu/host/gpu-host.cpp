@@ -93,6 +93,7 @@
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
 #include "RgfxSharedPipelines.hpp"
+#include "RgfxSharedTextureNames.hpp"
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
@@ -429,6 +430,7 @@ class Host {
         if (ram_fd_ >= 0) close(ram_fd_);
         ram_fd_ = -1;
       } else {
+        ram_host_ = at;
         ram_size_ = surface_ram_bytes;
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
@@ -877,12 +879,24 @@ class Host {
       say("surfaces: %zu blocks in place; %llu made, %llu locks, %llu downloads", surfaces_.size(),
           (unsigned long long)surface_serials_, (unsigned long long)surface_locks_,
           (unsigned long long)surface_downloads_);
-      for (const auto& [id, b] : surfaces_)
-        say("  surface %u: block %#llx, %llu KiB at %#llx, %zu holders, generation %llu%s%s%s, %zu writes pending",
+      for (const auto& [id, b] : surfaces_) {
+        uint32_t nonzero_sample = 0;
+        if (ram_host_ && b.ram_offset < ram_size_ && b.length >= 4 &&
+            b.length <= ram_size_ - b.ram_offset) {
+          const uint32_t* words =
+              reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(ram_host_) + b.ram_offset);
+          const uint64_t total_words = b.length / 4;
+          const uint64_t step = total_words > 4096 ? total_words / 4096 : 1;
+          for (uint64_t wi = 0, n = 0; wi < total_words && n < 4096; wi += step, ++n) {
+            if ((words[wi] & 0x00ffffffu) != 0) ++nonzero_sample;
+          }
+        }
+        say("  surface %u: block %#llx, %llu KiB at %#llx, %zu holders, generation %llu%s%s%s, %zu writes pending, nonzero_sample=%u",
             id, (unsigned long long)b.offset, (unsigned long long)(b.length >> 10),
             (unsigned long long)b.ram_offset, b.holds.size(), (unsigned long long)b.cpu_gen,
             b.making ? ", making" : "", b.releasing ? ", releasing" : "", b.written ? ", written" : "",
-            b.writes.size());
+            b.writes.size(), nonzero_sample);
+      }
     }
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
@@ -1790,10 +1804,12 @@ class Host {
         // against the cache's copy alignment. A linear texture's stricter alignment sends
         // Safari tiles to private copies that the compositor cannot share with WebKit.
         if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
-        out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
-                 kRgfxKextFeatureDeferredAnswers |
-                 (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
-                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
+        out[1] = rgfxShtexKextWord(
+            kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
+                kRgfxKextFeatureDeferredAnswers |
+                (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
+                (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0),
+            features_ext_);
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
       case kRgfxAccelMethodDeviceInfo: {
@@ -1803,6 +1819,84 @@ class Host {
           return kIOReturnBadArgument;
         const uint8_t* info = const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET;
         struct_out.assign(info, info + rq.struct_out_max);
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodSharedTextureExport: {
+        if (!(features_ext_ & RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES)) return kIOReturnUnsupported;
+        if (n_in != 3 || n_out != 1 || in[2] > UINT32_MAX || rq.struct_in_size != 0)
+          return kIOReturnBadArgument;
+        const uint64_t ctx = in[0], obj_id = in[1];
+        const uint32_t surface = static_cast<uint32_t>(in[2]);
+        out[0] = RGFX_STATUS_REFUSED;
+        if (!surface || !rgfxShtexIdInContext(ctx, obj_id)) return kIOReturnBadArgument;
+        uint64_t name = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context || c.context != ctx) return kIOReturnBadArgument;
+          if (shared_textures_.count(surface)) return kIOReturnExclusiveAccess;
+          if (shared_textures_.size() >= kRgfxSharedTextureNamesMax) return kIOReturnNoResources;
+          name = ++shared_texture_names_;
+          shared_textures_[surface] = {0, true};
+        }
+        std::vector<uint8_t> reply;
+        const int32_t r = post(bytes_of(rgfxSharedTextureNameMessage(obj_id, name)),
+                               RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+        const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : uint32_t{RGFX_STATUS_REFUSED};
+        const bool named = r == kIOReturnSuccess && status == RGFX_STATUS_OK;
+        bool gone_meanwhile = false;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          auto it = shared_textures_.find(surface);
+          if (it == shared_textures_.end()) {
+            gone_meanwhile = true;
+          } else if (named) {
+            it->second.name = name;
+            it->second.exporting = false;
+          } else {
+            shared_textures_.erase(it);
+          }
+        }
+        if ((r == kIOReturnSuccess || r == kIOReturnAborted) && (!named || gone_meanwhile))
+          post(bytes_of(rgfxSharedTextureUnnameMessage(name)));
+        VERBOSE("context %u: shared texture %#llx is token %u's name %llu (status %u)",
+                c.context, (unsigned long long)obj_id, surface, (unsigned long long)name, status);
+        out[0] = status;
+        return r;
+      }
+      case kRgfxAccelMethodSharedTextureImport: {
+        if (!(features_ext_ & RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES)) return kIOReturnUnsupported;
+        if (n_in != 4 || n_out != 1 || in[3] > UINT32_MAX || rq.struct_in_size != 0 ||
+            rq.struct_out_max != sizeof(RgfxTextureDescriptor))
+          return kIOReturnBadArgument;
+        const uint64_t ctx = in[0], obj_id = in[1], resource_id = in[2];
+        const uint32_t surface = static_cast<uint32_t>(in[3]);
+        out[0] = RGFX_STATUS_REFUSED;
+        struct_out.assign(sizeof(RgfxTextureDescriptor), 0);
+        if (!surface || !rgfxShtexIdInContext(ctx, obj_id)) return kIOReturnBadArgument;
+        uint64_t name = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context || c.context != ctx) return kIOReturnBadArgument;
+          auto it = shared_textures_.find(surface);
+          if (it == shared_textures_.end() || it->second.exporting || !it->second.name)
+            return kIOReturnNotReady;
+          name = it->second.name;
+        }
+        std::vector<uint8_t> reply;
+        const int32_t r = post(bytes_of(rgfxSharedTextureImportMessage(obj_id, name, resource_id)),
+                               RGFX_EVT_SHARED_TEXTURE, &reply, nullptr, gone);
+        if (r == kIOReturnAborted) {
+          RgfxObjectDestroy destroy = {};
+          destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
+          destroy.obj_id = obj_id;
+          post(bytes_of(destroy));
+        }
+        if (r != kIOReturnSuccess) return r;
+        RgfxSharedTexture answer = {};
+        if (reply.size() < sizeof answer) return kIOReturnInternalError;
+        memcpy(&answer, reply.data(), sizeof answer);
+        out[0] = answer.status;
+        memcpy(struct_out.data(), &answer.desc, sizeof answer.desc);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodOpenContext: {
@@ -2755,6 +2849,7 @@ class Host {
         c.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
+        std::string frag_fn; // the render encoder's fragment function, as last set
         uint32_t pass_draws = 0;
         bool in_pass = false;
         uint32_t pipeline_draws = 0;  // the pass's draws when its last pipeline was set
@@ -2794,6 +2889,10 @@ class Host {
               if (trace_draws) {  // which texture: the low bits of its object, its format and kind
                 snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)(color.texture_obj_id & 0xffff), format, kind);
                 text += one;
+                if (color.resolve_texture_obj_id) {
+                  snprintf(one, sizeof one, "->#%llx", (unsigned long long)(color.resolve_texture_obj_id & 0xffff));
+                  text += one;
+                }
               }
               snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", trace_draws ? "" : " ", wh.first, wh.second,
                        color.load_action == 1 ? 'L' : color.load_action == 2 ? 'C' : '-',
@@ -2838,7 +2937,79 @@ class Host {
             auto it = names_.find(id);
             if (pass_draws != pipeline_draws) text += "*" + std::to_string(pass_draws - pipeline_draws);
             pipeline_draws = pass_draws;
-            text += " {" + (it != names_.end() ? it->second : std::string("?")) + "}";
+            frag_fn = (it != names_.end() ? it->second : std::string("?"));
+            text += " {" + frag_fn + "}";
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER ||
+                                     h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS)) {
+            auto log_frag_buf = [&](uint64_t buf_id, uint64_t off, uint64_t slot) {
+              if (!buf_id) return;
+              std::lock_guard<std::mutex> tracing(trace_lock_);
+              auto at = where_.find(buf_id);
+              std::string key = "fb:" + frag_fn + ":" + std::to_string(slot);
+              if (at == where_.end()) {
+                if (shown_[key]++ == 0) {
+                  say("frag-buf of %s[%llu]: <unmapped #%llx+%llu>", frag_fn.c_str(),
+                      (unsigned long long)slot, (unsigned long long)(buf_id & 0xffff),
+                      (unsigned long long)off);
+                }
+                return;
+              }
+              if (frag_fn == "fsCALayer" && slot == 12 && at->second + off + 320 <= size_) {
+                if (shown_[key]++ >= 6) return;
+                uint64_t vals[40];
+                memcpy(vals, const_cast<uint8_t*>(region_ + at->second + off), sizeof vals);
+                std::string all;
+                for (size_t wi = 0; wi < 40; ++wi) {
+                  char one[32];
+                  snprintf(one, sizeof one, " %zu:%llu", wi, (unsigned long long)vals[wi]);
+                  all += one;
+                }
+                say("frag-buf64 of fsCALayer[12]:%s", all.c_str());
+                return;
+              }
+              if (at->second + off + 16 > size_) return;
+              size_t avail_words = std::min<size_t>(16, (size_ - (at->second + off)) / 4);
+              uint32_t words[16] = {};
+              memcpy(words, const_cast<uint8_t*>(region_ + at->second + off), avail_words * 4);
+              std::string all;
+              for (size_t wi = 0; wi < avail_words; ++wi) {
+                uint32_t w = words[wi];
+                float f;
+                memcpy(&f, &w, 4);
+                char one[40];
+                if (w == 0) snprintf(one, sizeof one, " 0");
+                else if (w < 65536) snprintf(one, sizeof one, " #%u", w);
+                else snprintf(one, sizeof one, " %.6g", f);
+                all += one;
+              }
+              if (frag_fn == "composite_1_layers_frag_func") {
+                static std::unordered_map<std::string, std::string> last_comp;
+                static std::unordered_map<std::string, int> comp_changes;
+                if (last_comp[key] != all && comp_changes[key]++ < 32) {
+                  last_comp[key] = all;
+                  say("frag-buf of %s[%llu]:%s", frag_fn.c_str(), (unsigned long long)slot, all.c_str());
+                }
+              } else if (shown_[key]++ < 6) {
+                say("frag-buf of %s[%llu]:%s", frag_fn.c_str(), (unsigned long long)slot, all.c_str());
+              }
+            };
+            if (h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER && h.len >= sizeof h + 24) {
+              uint64_t b[3];  // buffer_obj_id, offset, index
+              memcpy(b, record.data() + o + sizeof h, sizeof b);
+              log_frag_buf(b[0], b[1], b[2]);
+            } else if (h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS &&
+                       h.len >= sizeof h + sizeof(RgfxOpSetFragmentBuffers)) {
+              RgfxOpSetFragmentBuffers hdr;
+              memcpy(&hdr, record.data() + o + sizeof h, sizeof hdr);
+              const size_t avail = (h.len - sizeof h - sizeof hdr) / sizeof(RgfxBufferBinding);
+              const size_t n = std::min<size_t>(hdr.range_length, avail);
+              for (size_t bi = 0; bi < n; ++bi) {
+                RgfxBufferBinding eb;
+                memcpy(&eb, record.data() + o + sizeof h + sizeof hdr + bi * sizeof(RgfxBufferBinding),
+                       sizeof eb);
+                log_frag_buf(eb.buffer_obj_id, eb.offset, hdr.range_location + bi);
+              }
+            }
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && h.len >= sizeof h + 16) {
             uint64_t d[2];  // the texture, the index
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2851,6 +3022,43 @@ class Host {
                      it != sizes_.end() ? it->second.first : 0, it != sizes_.end() ? it->second.second : 0,
                      f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?');
             text += one;
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetFragmentTextures)) {
+            RgfxOpSetFragmentTextures hdr;
+            memcpy(&hdr, record.data() + o + sizeof h, sizeof hdr);
+            const size_t avail = (h.len - sizeof h - sizeof hdr) / sizeof(RgfxTextureBinding);
+            const size_t n = std::min<size_t>(hdr.range_length, avail);
+            std::lock_guard<std::mutex> tracing(trace_lock_);
+            for (size_t ti = 0; ti < n; ++ti) {
+              RgfxTextureBinding tb;
+              memcpy(&tb, record.data() + o + sizeof h + sizeof hdr + ti * sizeof(RgfxTextureBinding), sizeof tb);
+              auto it = sizes_.find(tb.texture_obj_id);
+              auto f = formats_.find(tb.texture_obj_id);
+              auto k = kinds_.find(tb.texture_obj_id);
+              char one[96];
+              snprintf(one, sizeof one, " t%llu=#%llx:%ux%u/f%u%c",
+                       (unsigned long long)(hdr.range_location + ti),
+                       (unsigned long long)(tb.texture_obj_id & 0xffff),
+                       it != sizes_.end() ? it->second.first : 0,
+                       it != sizes_.end() ? it->second.second : 0,
+                       f != formats_.end() ? f->second : 0,
+                       k != kinds_.end() && k->second ? k->second : '?');
+              text += one;
+            }
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORT &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetViewport)) {
+            RgfxOpSetViewport vp;
+            memcpy(&vp, record.data() + o + sizeof h, sizeof vp);
+            double ox, oy, w, ht, zn, zf;
+            memcpy(&ox, &vp.origin_x_bits, sizeof ox);
+            memcpy(&oy, &vp.origin_y_bits, sizeof oy);
+            memcpy(&w, &vp.width_bits, sizeof w);
+            memcpy(&ht, &vp.height_bits, sizeof ht);
+            memcpy(&zn, &vp.znear_bits, sizeof zn);
+            memcpy(&zf, &vp.zfar_bits, sizeof zf);
+            char one[96];
+            snprintf(one, sizeof one, " vp=%.0f,%.0f+%.0fx%.0f[%.1f..%.1f]", ox, oy, w, ht, zn, zf);
+            text += one;
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
             uint64_t d[4];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2858,6 +3066,52 @@ class Host {
             snprintf(one, sizeof one, " s%llu,%llu+%llux%llu", (unsigned long long)d[0], (unsigned long long)d[1],
                      (unsigned long long)d[2], (unsigned long long)d[3]);
             text += one;
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORTS &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetViewports)) {
+            RgfxOpSetViewports hdr;
+            memcpy(&hdr, record.data() + o + sizeof h, sizeof hdr);
+            char one[128];
+            if (hdr.count >= 1 && h.len >= sizeof h + sizeof hdr + sizeof(RgfxViewportElem)) {
+              RgfxViewportElem vp;
+              memcpy(&vp, record.data() + o + sizeof h + sizeof hdr, sizeof vp);
+              double ox, oy, w, ht, zn, zf;
+              memcpy(&ox, &vp.origin_x_bits, sizeof ox);
+              memcpy(&oy, &vp.origin_y_bits, sizeof oy);
+              memcpy(&w, &vp.width_bits, sizeof w);
+              memcpy(&ht, &vp.height_bits, sizeof ht);
+              memcpy(&zn, &vp.znear_bits, sizeof zn);
+              memcpy(&zf, &vp.zfar_bits, sizeof zf);
+              snprintf(one, sizeof one, " vps=%llu:%.0f,%.0f+%.0fx%.0f[%.1f..%.1f]",
+                       (unsigned long long)hdr.count, ox, oy, w, ht, zn, zf);
+            } else {
+              snprintf(one, sizeof one, " vps=%llu", (unsigned long long)hdr.count);
+            }
+            text += one;
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECTS &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetScissorRects)) {
+            RgfxOpSetScissorRects hdr;
+            memcpy(&hdr, record.data() + o + sizeof h, sizeof hdr);
+            char one[128];
+            if (hdr.count >= 1 && h.len >= sizeof h + sizeof hdr + 32) {
+              uint64_t d[4];
+              memcpy(d, record.data() + o + sizeof h + sizeof hdr, sizeof d);
+              snprintf(one, sizeof one, " scs=%llu:%llu,%llu+%llux%llu", (unsigned long long)hdr.count,
+                       (unsigned long long)d[0], (unsigned long long)d[1],
+                       (unsigned long long)d[2], (unsigned long long)d[3]);
+            } else {
+              snprintf(one, sizeof one, " scs=%llu", (unsigned long long)hdr.count);
+            }
+            text += one;
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_COUNT &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetVertexAmplificationCount)) {
+            RgfxOpSetVertexAmplificationCount hdr;
+            memcpy(&hdr, record.data() + o + sizeof h, sizeof hdr);
+            text += " amp=" + std::to_string(hdr.count);
+          } else if (trace_draws && h.tag >= RGFX_OP_RENDER_USE_HEAPS &&
+                     h.tag <= RGFX_OP_RENDER_USE_RESOURCES_STAGES && h.len >= sizeof h + 8) {
+            uint64_t cnt = 0;
+            memcpy(&cnt, record.data() + o + sizeof h, sizeof cnt);
+            text += " use" + std::to_string(h.tag) + "=" + std::to_string(cnt);
           } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // A compute encoder's kernel, the textures it is given and what it dispatches.
             uint64_t id;
@@ -3420,6 +3674,16 @@ class Host {
   // A surface is gone from every process: its memory is given out again once no block names
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
   int32_t surface_gone(int fd, uint32_t surface) {
+    uint64_t shtex_name = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = shared_textures_.find(surface);
+      if (it != shared_textures_.end()) {
+        shtex_name = it->second.name;
+        shared_textures_.erase(it);
+      }
+    }
+    if (shtex_name) post(bytes_of(rgfxSharedTextureUnnameMessage(shtex_name)));
     std::unique_lock<std::mutex> hold(surface_lock_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     constexpr auto kGonePeerCheck = std::chrono::milliseconds(100);
@@ -3895,6 +4159,12 @@ class Host {
   DisplayEvents display_events_;
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
+  struct SharedTextureToken {
+    uint64_t name = 0;
+    bool exporting = false;
+  };
+  std::unordered_map<uint32_t, SharedTextureToken> shared_textures_;
+  uint64_t shared_texture_names_ = 0;
   uint32_t display_context_ = 0;
   uint64_t display_queue_ = 0;  // its listen queue's id, 0 before the display's start
 
@@ -3905,6 +4175,7 @@ class Host {
   uint64_t display_consumed_ = 0;              // the service thread's count of that ring
 
   int ram_fd_ = -1;        // the surface RAM's file
+  void* ram_host_ = nullptr;
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device

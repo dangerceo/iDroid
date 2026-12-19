@@ -27,6 +27,7 @@ final class DisplayLink {
             System.loadLibrary("idroidpanel");
             return true;
         } catch (Throwable t) {
+            android.util.Log.e("iDroid", "Failed to load idroidpanel", t);
             return false;
         }
     }
@@ -166,6 +167,24 @@ final class DisplayLink {
             int x, int y, int w, int h, int panelW, int panelH, boolean visible);
 
     private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
+
+    static void vrSurface(Surface surface) {
+        if (LOADED) setVrSurface(surface);
+    }
+
+    static void vrPose(float qx, float qy, float qz, float qw, float yawOffset) {
+        if (LOADED) setVrPose(qx, qy, qz, qw, yawOffset);
+    }
+
+    static boolean vrGaze(float[] outUv) {
+        return LOADED && getVrGaze(outUv);
+    }
+
+    private static native void setVrSurface(Surface surface);
+
+    private static native void setVrPose(float qx, float qy, float qz, float qw, float yawOffset);
+
+    private static native boolean getVrGaze(float[] outUv);
 
     private DisplayLink() {}
 }

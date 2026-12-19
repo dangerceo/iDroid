@@ -3131,7 +3131,56 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
+  if (finger >= 5 || phase > 4) return;
+  if (phase == 4) {
+    const float hx = x < 0 ? 0 : x > 1 ? 1 : x;
+    const float hy = y < 0 ? 0 : y > 1 ? 1 : y;
+    enum : uint32_t { kRange = 1, kPosition = 4 };
+    constexpr uint32_t kOptRange = 1u << 16, kOptDisplayIntegrated = 1u << 19;
+    constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
+    struct Element {
+      HidEventHeader h;
+      HidDigitizerEventData e;
+    } __attribute__((packed));
+    Element q[2] = {};
+    HidEventHeader head{};
+    head.timestamp = mach_time_of(d.input_time, time_ns);
+    head.sender = g_nodes[d.node].id;
+    head.options = kHidOptAbsolute | kOptRange;
+    head.event_count = 2;
+
+    HidDigitizerEventData hand{};
+    hand.size = sizeof hand;
+    hand.type = kDigitizer;
+    hand.options = head.options | kOptDisplayIntegrated;
+    hand.x = hx;
+    hand.y = hy;
+    hand.transducer_type = kHand;
+    hand.event_mask = kRange | kPosition;
+    hand.child_event_mask = kRange | kPosition;
+
+    HidDigitizerEventData e{};
+    e.size = sizeof e;
+    e.type = kDigitizer;
+    e.options = head.options;
+    e.depth = 1;
+    e.x = hx;
+    e.y = hy;
+    e.transducer_index = finger + 1;
+    e.transducer_type = kFinger;
+    e.identity = finger + 2;
+    e.event_mask = kRange | kPosition;
+    e.orientation_type = 2;
+    e.quality = e.density = e.irregularity = 1.0;
+    e.major_radius = e.minor_radius = 5.0;
+
+    q[0].h = head;
+    q[0].e = hand;
+    q[1].h = head;
+    q[1].e = e;
+    hid_enqueue(d, q, sizeof q);
+    return;
+  }
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
@@ -4226,6 +4275,10 @@ void input_from_host(const hostlink::Input& in) {
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
+      if (in.b == 4) {
+        touch_from_host(*d, in.a, 4, in.x, in.y, in.time_ns);
+        return;
+      }
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.

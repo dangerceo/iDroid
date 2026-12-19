@@ -5,6 +5,8 @@
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -64,7 +66,9 @@
             </intent-filter>
             <!-- A long press on the app's icon: the settings. -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
-        </activity>
+              <meta-data android:name="com.samsung.android.vr.activity" android:value="true" />
+      <meta-data android:name="com.samsung.android.vr.activity.config" android:value="allow_bypass_setup_wizard" />
+</activity>
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
@@ -178,5 +182,6 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
-    </application>
+      <meta-data android:name="com.samsung.android.vr.application.mode" android:value="dual" />
+  </application>
 </manifest>

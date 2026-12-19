@@ -55,7 +55,8 @@ class DisplayOut {
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
-    panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
+    const char* lin = getenv("IDROID_LINEAR_DISPLAY");
+    panvk_ = (drv && strcmp(drv, "libvulkan_panfrost.so") == 0) || (lin && strcmp(lin, "1") == 0);
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());

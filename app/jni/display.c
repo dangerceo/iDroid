@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "gearvr_stereo.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -804,7 +805,7 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
 // filled.
 static void cursor_look(struct CursorLook* c) {
   memset(c, 0, sizeof *c);
-  const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
+  const int can_show = !gearvr_stereo_is_active() && g_layer && g_shown && g_on_screen && g_alpha > 0 &&
                        g_cursor_visible && g_width > 0 && g_height > 0 &&
                        g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
                        g_cursor_w > 0 && g_cursor_h > 0 &&
@@ -880,7 +881,7 @@ static void attach_cursor_image(void) {
 static void look_now(struct Look* look) {
   memset(look, 0, sizeof *look);
   look->has_buffer = g_on_screen;
-  look->visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
+  look->visible = !gearvr_stereo_is_active() && g_shown && g_on_screen && !g_hidden && g_alpha > 0;
   if (look->visible) look->alpha = g_alpha;
   if (g_on_screen && g_width > 0 && g_height > 0) {
     look->placed = 1;
@@ -999,6 +1000,7 @@ static void forget_buffers(void) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
   }
+  gearvr_stereo_forget_buffers();
 }
 
 static void serve(int fd) {
@@ -1109,7 +1111,24 @@ static void serve(int fd) {
       int resized = 0;
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
-      if (had_frame && !skip) {
+      if (had_frame && !skip && gearvr_stereo_is_active()) {
+        int notify_shown = !g_on_screen || g_hidden || !g_layer_shown;
+        g_on_screen = 1;
+        g_hidden = 0;
+        g_layer_shown = 1;
+        g_on_screen_seq = p.c;
+        if (b->width != g_frame_width || b->height != g_frame_height) g_size_changed = 1;
+        g_frame_width = b->width;
+        g_frame_height = b->height;
+        resized = g_size_changed;
+        g_size_changed = 0;
+        uint32_t generation = g_generation;
+        gearvr_stereo_set_release_cb(release_frame);
+        gearvr_stereo_on_frame(id, b->buffer, b->width, b->height, fence, generation, p.c,
+                               (p.d & kDisplayReleaseFences) != 0);
+        pthread_mutex_unlock(&g_lock);
+        if (notify_shown) tell_java(g_on_layer_shown);
+      } else if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -1633,4 +1652,41 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
     send_display_refresh_locked();
   }
   pthread_mutex_unlock(&g_client_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setVrSurface(JNIEnv* env, jclass cls, jobject surface) {
+  (void)cls;
+  ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+  gearvr_stereo_set_release_cb(release_frame);
+  gearvr_stereo_set_window(win);
+  if (win) ANativeWindow_release(win);
+  pthread_mutex_lock(&g_lock);
+  if (g_layer) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    set_look(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setVrPose(JNIEnv* env, jclass cls,
+                                                                   jfloat qx, jfloat qy, jfloat qz,
+                                                                   jfloat qw, jfloat yawOffset) {
+  (void)env;
+  (void)cls;
+  gearvr_stereo_set_pose(qx, qy, qz, qw, yawOffset);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_getVrGaze(JNIEnv* env, jclass cls,
+                                                                       jfloatArray outUv) {
+  (void)cls;
+  float u = 0.5f, v = 0.5f;
+  int hit = 0;
+  gearvr_stereo_get_gaze(&u, &v, &hit);
+  if (outUv && (*env)->GetArrayLength(env, outUv) >= 2) {
+    jfloat buf[2] = {u, v};
+    (*env)->SetFloatArrayRegion(env, outUv, 0, 2, buf);
+  }
+  return hit ? JNI_TRUE : JNI_FALSE;
 }

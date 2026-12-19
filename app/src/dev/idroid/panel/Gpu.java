@@ -14,9 +14,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -112,10 +116,10 @@ final class Gpu {
     }
 
     enum TurnipMode {
-        SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
-        UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
-        UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
-        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+        SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc", "FD_DEV_FEATURES=storage_16bit=1"),
+        UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1,storage_16bit=1"),
+        UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG=", "FD_DEV_FEATURES=storage_16bit=1"),
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc", "FD_DEV_FEATURES=storage_16bit=1");
 
         private static final String PREF = "turnip_mode";
         final int label;
@@ -193,6 +197,15 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            if (device == Device.VISION) {
+                File bin = new File(bundleDst, "reims-graphics");
+                int platform = machoPlatform(new File(home, "root/sbin/launchd"), 11);
+                if (bin.isFile()) {
+                    byte[] raw = Files.readAllBytes(bin.toPath());
+                    byte[] stamped = stampMachOPlatform(raw, platform);
+                    if (stamped != raw) Files.write(bin.toPath(), stamped);
+                }
+            }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
@@ -225,7 +238,11 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                if (a.probe != Probe.SERVICES) {
+                    if (device == Device.VISION && visionStereo(c))
+                        Collections.addAll(cmd, "--env", "IDROID_LINEAR_DISPLAY=1");
+                    Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                }
                 cmd.add(SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, a.small);
@@ -870,6 +887,90 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    static boolean visionStereo(Context c) {
+        return c.getSharedPreferences("vision", Context.MODE_PRIVATE).getBoolean("stereo_sbs", false);
+    }
+
+    static void setVisionStereo(Context c, boolean enabled) {
+        c.getSharedPreferences("vision", Context.MODE_PRIVATE).edit().putBoolean("stereo_sbs", enabled).apply();
+    }
+
+    static int machoPlatform(File macho, int fallback) {
+        try (RandomAccessFile r = new RandomAccessFile(macho, "r")) {
+            byte[] hdr = new byte[32];
+            r.readFully(hdr);
+            ByteBuffer lb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+            if (lb.getInt(0) != 0xFEEDFACF) return fallback;
+            int ncmds = lb.getInt(16), sizeofcmds = lb.getInt(20);
+            if (ncmds <= 0 || sizeofcmds <= 0 || sizeofcmds > 1 << 20) return fallback;
+            byte[] cmds = new byte[sizeofcmds];
+            r.readFully(cmds);
+            ByteBuffer cb = ByteBuffer.wrap(cmds).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0, off = 0; i < ncmds && off + 8 <= sizeofcmds; i++) {
+                int cmd = cb.getInt(off), csz = cb.getInt(off + 4);
+                if (csz < 8 || off > sizeofcmds - csz) break;
+                if (cmd == 0x32 /* LC_BUILD_VERSION */ && csz >= 24) {
+                    int p = cb.getInt(off + 8);
+                    if (p > 0) return p;
+                }
+                off += csz;
+            }
+        } catch (IOException ignored) {
+        }
+        return fallback;
+    }
+
+    static byte[] stampMachOPlatform(byte[] bytes, int platform) {
+        if (bytes.length < 32) return bytes;
+        ByteBuffer lb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (lb.getInt(0) != 0xFEEDFACF) return bytes;
+        int ncmds = lb.getInt(16), sizeofcmds = lb.getInt(20);
+        if (ncmds <= 0 || sizeofcmds <= 0 || 32L + sizeofcmds > bytes.length) return bytes;
+        int bvOff = -1, csOff = 0, csSize = 0, end = 32 + sizeofcmds;
+        for (int i = 0, off = 32; i < ncmds && off + 8 <= end; i++) {
+            int cmd = lb.getInt(off), csz = lb.getInt(off + 4);
+            if (csz < 8 || off > end - csz) return bytes;
+            if (cmd == 0x32 /* LC_BUILD_VERSION */ && csz >= 24) bvOff = off;
+            else if (cmd == 0x1D /* LC_CODE_SIGNATURE */ && csz >= 16) {
+                csOff = lb.getInt(off + 8);
+                csSize = lb.getInt(off + 12);
+            }
+            off += csz;
+        }
+        if (bvOff < 0 || lb.getInt(bvOff + 8) == platform) return bytes;
+        byte[] out = bytes.clone();
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(bvOff + 8, platform);
+        if (csOff > 0 && csSize >= 20 && (long) csOff + csSize <= out.length) {
+            ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN);
+            if (bb.getInt(csOff) == 0xFADE0CC0) {
+                int count = bb.getInt(csOff + 8);
+                for (int k = 0; k < count && (long) csOff + 12 + (long) (k + 1) * 8 <= (long) csOff + csSize; k++) {
+                    int boff = bb.getInt(csOff + 16 + k * 8);
+                    int cd = csOff + boff;
+                    if (boff < 0 || (long) cd + 44 > (long) csOff + csSize || bb.getInt(cd) != 0xFADE0C02) continue;
+                    int cdLen = bb.getInt(cd + 4), hashOff = bb.getInt(cd + 16);
+                    int nCode = bb.getInt(cd + 28), codeLimit = bb.getInt(cd + 32);
+                    int hashSize = out[cd + 36] & 0xFF, hashType = out[cd + 37] & 0xFF, pageShift = out[cd + 39] & 0xFF;
+                    if (hashSize != 32 || hashType != 2 || pageShift < 12 || pageShift > 20 || nCode <= 0) continue;
+                    int pageSize = 1 << pageShift;
+                    int slot = (bvOff + 8) / pageSize;
+                    if (slot < 0 || slot >= nCode || codeLimit > out.length || (long) cd + cdLen > out.length) continue;
+                    if ((long) hashOff + (long) (slot + 1) * 32 > cdLen) continue;
+                    int pageStart = slot * pageSize;
+                    int chunk = Math.min(pageSize, codeLimit - pageStart);
+                    if (chunk <= 0) continue;
+                    try {
+                        MessageDigest md = MessageDigest.getInstance("SHA-256");
+                        md.update(out, pageStart, chunk);
+                        System.arraycopy(md.digest(), 0, out, cd + hashOff + slot * 32, 32);
+                    } catch (NoSuchAlgorithmException ignored) {
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */

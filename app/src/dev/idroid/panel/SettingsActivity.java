@@ -1266,6 +1266,16 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+        if (current == Device.VISION) {
+            boolean stereo = Gpu.visionStereo(this);
+            ui.switchRow(g, "VR Headset Stereo (Side-by-Side)",
+                    stereo ? "Dual-eye SBS layout for Gear VR / headset" : "Single-eye full-screen landscape",
+                    stereo,
+                    (button, checked) -> {
+                        Gpu.setVisionStereo(this, checked);
+                        button.post(this::render);
+                    });
+        }
         g = group(getString(R.string.settings_advanced));
         String customSerial = Kernel.serial(this);
         String serialDetail = customSerial != null

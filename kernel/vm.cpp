@@ -174,12 +174,30 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
   }
 }
 
+bool range_unmapped(uint64_t lo, uint64_t hi) {
+  FILE* f = fopen("/proc/self/maps", "r");
+  if (!f) return false;
+  char line[512];
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long start = 0, end = 0;
+    if (sscanf(line, "%llx-%llx", &start, &end) == 2 && end > lo && start < hi) {
+      fclose(f);
+      return false;
+    }
+  }
+  fclose(f);
+  return true;
+}
+
 }  // namespace
 
 void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
+  if (!range_unmapped(kGuestLo, g_guest_hi))
+    fatal("cannot reserve the guest range %#llx..%#llx: overlaps host mapping",
+          (unsigned long long)kGuestLo, (unsigned long long)g_guest_hi);
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));

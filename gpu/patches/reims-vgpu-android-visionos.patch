@@ -1,0 +1,80 @@
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 19678a7..ec3dba9 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -173,6 +173,9 @@ use reims_vgpu_vulkan::rt_platform;
+ use zerocopy::FromBytes;
+ 
+ /// The most compile threads a device runs.
++#[cfg(target_os = "android")]
++const MAX_THREADS: usize = 2;
++#[cfg(not(target_os = "android"))]
+ const MAX_THREADS: usize = 4;
+ 
+ /// The target of each compile's line.
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+index 50e0439..6232fd5 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+@@ -479,7 +479,7 @@ use reims_vgpu_vulkan::core::memory::mapping::Mapping;
+ use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
+ use reims_vgpu_vulkan::core::platform::device::{GpuDevice as _, NoCopyDeallocator};
+ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
+-use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _};
++use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _, MemoryFor};
+ use reims_vgpu_vulkan::core::platform::values::{
+     BufferDesc, HeapDesc, OptionSet, PagesAccess, PagesPlane, pages_why_as,
+ };
+@@ -3823,23 +3823,22 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+             return Some(answer(RGFX_STATUS_INVALID_ARGUMENT, 0));
+         };
+         let entry = self.entry(m.obj_id);
+-        Some(
+-            match entry.map(|e| (&e.handle, e.escape.as_ref().map(|e| e.over()))) {
+-                Some((super::ObjHandle::Refused(refused), _)) => {
+-                    refused.used(m.obj_id);
+-                    answer(RGFX_STATUS_REFUSED, 0)
++        Some(match entry.map(|e| &e.handle) {
++            Some(super::ObjHandle::Refused(refused)) => {
++                refused.used(m.obj_id);
++                answer(RGFX_STATUS_REFUSED, 0)
++            }
++            Some(super::ObjHandle::Buffer(buffer)) => {
++                if !buffer.make_memory(MemoryFor::Command) {
++                    return Some(answer(RGFX_STATUS_REFUSED, 0));
+                 }
+-                Some((
+-                    super::ObjHandle::Buffer(buffer),
+-                    Some(
+-                        super::escape::NoCopy::Pages
+-                        | super::escape::NoCopy::ReadOnlyPages
+-                        | super::escape::NoCopy::HostMemory,
+-                    ),
+-                )) => answer(RGFX_STATUS_OK, buffer.gpu_address()),
+-                _ => answer(RGFX_STATUS_NOT_FOUND, 0),
+-            },
+-        )
++                answer(RGFX_STATUS_OK, buffer.gpu_address())
++            }
++            Some(super::ObjHandle::Heap(heap)) => {
++                answer(RGFX_STATUS_OK, heap.gpu_address())
++            }
++            _ => answer(RGFX_STATUS_NOT_FOUND, 0),
++        })
+     }
+ 
+     /// Whether a `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` `message` is answered by a
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index fdfa4b2..75101b8 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -153,6 +153,9 @@ use crate::core::sync::{Condvar, Mutex, MutexGuard};
+ use crate::os::OsClock;
+ 
+ /// The most memory a helper may hold on any host: 3 GiB.
++#[cfg(target_os = "android")]
++const MEMORY_MOST: u64 = 1 << 30;
++#[cfg(not(target_os = "android"))]
+ const MEMORY_MOST: u64 = 3 << 30;
+ 
+ /// The longest a helper may run: 10 minutes.

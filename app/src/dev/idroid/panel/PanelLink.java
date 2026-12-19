@@ -50,7 +50,7 @@ final class PanelLink {
     private static final int GAMEPAD_ENABLE = 0x45474449; // 'IDGE'
     volatile int panelOrientation = 1;
 
-    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, HOVER = 4;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,

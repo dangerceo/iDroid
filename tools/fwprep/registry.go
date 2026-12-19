@@ -271,6 +271,23 @@ func padAdded() map[string][]kv {
 	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
 }
 
+// Apple Vision Pro (RealityDevice14,1: N301AP, T8112, board 0x42).
+var visionFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NNN301\x00"),
+	"mlb-serial-number":       []byte("C07N30100000000AB\x00"),
+	"model-number":            []byte("MQL83\x00"),
+	"region-info":             []byte("LL/A\x00"),
+	"regulatory-model-number": []byte("A2117\x00"),
+}
+
+var visionAdded = map[string][]kv{
+	"chosen": append([]kv{
+		{"chip-id", vData(u32(0x8112))},
+		{"board-id", vData(u32(0x42))},
+		{"unique-chip-id", vData(u64(0x001A2B3C4D5E6F71))},
+		{"display-scale", vData(u32(2))},
+	}, phoneAdded["chosen"]...),
+}
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -390,6 +407,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, padAdded()
 	}
+	if cstr(m) == visionDevice {
+		deviceFills, deviceAdded = visionFills, visionAdded
+	}
 	if devID != nil {
 		deviceFills = applyIdentityFills(deviceFills, devID)
 	}
@@ -471,10 +491,23 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
-	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	if cstr(m) == visionDevice {
+		services = append(services,
+			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}),
+			hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, nil),
+			hidService(id, "pointer", "Magic Trackpad", 0x01, 0x02, vDict{
+				{"Built-In", vBool(false)},
+				{"Transport", vStr("Bluetooth")},
+				{"VendorID", vNum(0x004C)},
+				{"ProductID", vNum(0x0265)},
+			}),
+		)
+	} else {
+		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	}
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
-	if !watch {
+	if !watch && cstr(m) != visionDevice {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id), keyboardService(id), gamepadService(id), mouseService(id))
@@ -523,6 +556,19 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
+	if cstr(m) == visionDevice && find(tree, "disp0") == nil {
+		if armIO := find(tree, "arm-io"); armIO != nil {
+			armIO.children = append(armIO.children, &regNode{
+				name: "disp0", class: "IOService",
+				chain: []string{"IOService", "IORegistryEntry", "OSObject"}, planes: 3, id: id.take(),
+				props: vDict{
+					{"name", vData([]byte("disp0\x00"))},
+					{"device_type", vData([]byte("display-subsystem\x00"))},
+					{"compatible", vData([]byte("disp0,t8112\x00"))},
+				},
+			})
+		}
+	}
 	if disp0 := find(tree, "disp0"); disp0 != nil {
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
@@ -532,7 +578,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
-	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
+	if node := find(tree, "backlight"); node != nil && (lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") )) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -879,6 +925,9 @@ const macRegistryVersion = "mac-5\n"
 // And of an iPad's tree.
 const padRegistryVersion = "pad-4\n"
 
+// And of Apple Vision Pro's.
+const visionRegistryVersion = "vision-4\n"
+
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
@@ -887,6 +936,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if cstr(m) == visionDevice {
+		return visionRegistryVersion
 	}
 	return registryVersion
 }

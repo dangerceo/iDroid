@@ -39,6 +39,16 @@ enum Device {
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
             24_000_000_000L, 352f / 430f, 352),
+    /** Apple Vision Pro (N301AP, M2): visionOS 27.2.1 (24N124), shared cache on the System volume. */
+    VISION("RealityDevice14,1", "Apple Vision Pro", "Apple Vision Pro", "visionOS", "27.2.1", "24N124", "vision",
+            "https://updates.cdn-apple.com/2026FallFCS/6dde6100-c105-462d-81cc-99bdbd84de8b/"
+                    + "Apple_Vision_Pro_27.2.1_24N124_Restore.ipsw",
+            13021336589L,
+            new String[] {"Firmware/all_flash/DeviceTree.n301ap.im4p", "141-17569-169.dmg.aea"},
+            // The ZIP stores 47094 bytes for the tree; fwprep checks 47079 bytes after inflation.
+            new long[] {47094L, 12348030976L},
+            new long[] {16_000_000_000L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            26_000_000_000L, 16f / 9f, 1920),
     /**
      * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
      * system, as iPadOS. Its firmware is laid out as the phone's is, OS cryptex and all.
@@ -152,7 +162,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
+        return new Device[] {PHONE, PAD, VISION, MAC, WATCH};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

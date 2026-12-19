@@ -1732,6 +1732,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       crash_report(sig, si, uc, "fault");
       break;
     }
+    case SIGBUS:
+      if (si->si_code == BUS_ADRALN && isa_compat::emulate_unaligned_atomic(uc)) return;
+      crash_report(sig, si, uc, "fault");
+      break;
     default:
       crash_report(sig, si, uc, "fault");
       break;

@@ -1,0 +1,303 @@
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index efd2b98..009ca11 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2681,7 +2681,7 @@ impl RenderCommandEncoder {
+         &mut self,
+         state: Option<&DepthStencilState>,
+     ) -> Result<(), Error> {
+-        let tests = match state {
++        let mut tests = match state {
+             Some(state) => {
+                 if !state.is_of(self.building().device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+@@ -2690,6 +2690,9 @@ impl RenderCommandEncoder {
+             }
+             None => Tests::of(&DepthStencilDescriptor::default()),
+         };
++        if self.pass.stencil.is_none() {
++            tests.stencil = false;
++        }
+         if tests.depth() != self.tests.depth() {
+             self.dirty |= DEPTH;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index 04ca374..2dc8a8f 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -252,6 +252,9 @@ pub(crate) fn bound() -> u64 {
+ /// stage of a real program, of entry weight 35,063 beside a vertex stage of 431 (39,424 as
+ /// lavapipe's profile weighs it), grew the process by 316 MiB in 3.8 s on ANV (Mesa 26.2.6, the
+ /// Iris Xe of RPL-P); no render stage between 39,424 and this weight is measured.
++#[cfg(target_os = "android")]
++pub(crate) const RENDER_STAGE_WEIGHT: u64 = metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT;
++#[cfg(not(target_os = "android"))]
+ pub(crate) const RENDER_STAGE_WEIGHT: u64 = 99_109;
+ 
+ /// The stage bound a device test sets; none where zero ([`bound`]).
+diff --git a/crates/metal2vulkan/src/device/subgroup.rs b/crates/metal2vulkan/src/device/subgroup.rs
+index 0b91346..b389e72 100644
+--- a/crates/metal2vulkan/src/device/subgroup.rs
++++ b/crates/metal2vulkan/src/device/subgroup.rs
+@@ -82,6 +82,8 @@ pub enum Tier {
+     Cluster32,
+     /// Fragment with possibly partially occupied simdgroups.
+     PartialFragment,
++    /// Fragment single-lane fallback when fragment subgroups or quad control are unavailable.
++    SingleLane,
+     /// A kernel whose stage cannot run a 32-lane simdgroup on subgroups (the width cannot be
+     /// pinned, or an operation class is missing): simdgroups of the linear threads
+     /// `[32k, 32k + 32)` emulated through workgroup memory between workgroup barriers.
+@@ -290,6 +292,14 @@ fn needed_ops(class: &SimdClass) -> (OpBits, Feature) {
+ pub fn tier(class: &SimdClass, stage: Stage, model: &SubgroupModel) -> Result<Tier, Unsupported> {
+     match subgroup_tier(class, stage, model) {
+         Err(_) if stage == Stage::Kernel && emulable(class) => Ok(Tier::Emulated),
++        Err(_) if stage == Stage::Fragment && *class != SimdClass::Matrix => Ok(Tier::SingleLane),
++        Ok(_)
++            if stage == Stage::Fragment
++                && !model.quad_control
++                && matches!(class, SimdClass::Quad | SimdClass::CrossLane(_)) =>
++        {
++            Ok(Tier::SingleLane)
++        }
+         t => t,
+     }
+ }
+@@ -446,7 +456,7 @@ pub fn width_needs(stage: Stage, st: &StageSubgroup) -> Vec<Capability> {
+ pub fn requirement(t: Tier, stage: Stage, model: &SubgroupModel) -> SubgroupRequirement {
+     let st = model.stage(stage);
+     let size = match t {
+-        Tier::NoSubgroup | Tier::Linear | Tier::PartialFragment | Tier::Emulated => {
++        Tier::NoSubgroup | Tier::Linear | Tier::PartialFragment | Tier::Emulated | Tier::SingleLane => {
+             return SubgroupRequirement::NONE
+         }
+         Tier::Direct => 32,
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index a533643..b7f9c24 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -97,7 +97,7 @@ use crate::spirv::ids::{DemoteTy, Value as SValue};
+ /// Whether `inst` is an `insertvalue` or `extractvalue` on an aggregate that holds a pointer.
+ pub fn involved(cx: &SelectCx<'_>, inst: &Inst) -> bool {
+     let agg = match &inst.kind {
+-        InstKind::InsertValue { agg, .. } | InstKind::ExtractValue { agg, .. } => *agg,
++        InstKind::InsertValue { agg, .. } | InstKind::ExtractValue { agg, .. } | InstKind::Freeze(agg) => *agg,
+         _ => return false,
+     };
+     cx.value_ty(agg)
+@@ -302,6 +302,9 @@ fn member(cx: &SelectCx<'_>, agg: Value, path: &[u32]) -> Result<Member, Error>
+                     path = full;
+                     agg = *inner;
+                 }
++                InstKind::Freeze(inner) => {
++                    agg = *inner;
++                }
+                 InstKind::Phi { .. } if is_member_phi(cx, id) => {
+                     return Ok(Member::Phi { phi: id, path })
+                 }
+@@ -354,7 +357,6 @@ fn joined() -> Error {
+ pub fn refuse_supplier(cx: &SelectCx<'_>, inst: &Inst) -> Result<(), Error> {
+     let cause = match inst.kind {
+         InstKind::Select { .. } => ArithCause::PointerAggregateSelect,
+-        InstKind::Freeze(_) => ArithCause::PointerAggregateOther,
+         _ => return Ok(()),
+     };
+     match pointer_aggregate(cx, inst.ty) {
+diff --git a/crates/metal2vulkan/src/lower/simd/group.rs b/crates/metal2vulkan/src/lower/simd/group.rs
+index 22ff1da..f5b6586 100644
+--- a/crates/metal2vulkan/src/lower/simd/group.rs
++++ b/crates/metal2vulkan/src/lower/simd/group.rs
+@@ -688,6 +688,11 @@ pub(super) fn emit(
+         }
+         SimdStrategy::Group(g) => {
+             let a = args(cx, fb, at)?;
++            if cx.plan.simd.1 == Tier::SingleLane {
++                let x = single_lane_op(fb, g, &a)?;
++                cx.define(result, x);
++                return Ok(());
++            }
+             let lane = Lane {
+                 whole: super::whole_quad_at(cx, at),
+                 ..lane(cx, fb)?
+@@ -1831,3 +1836,63 @@ fn quad_op(
+         }
+     }
+ }
++
++fn single_lane_op(fb: &mut FunctionBuilder<'_>, g: &GroupPlan, a: &[SValue]) -> BResult<SValue> {
++    use GroupOp as G;
++    match g.op {
++        G::Broadcast
++        | G::Shuffle
++        | G::ShuffleXor
++        | G::ShuffleUp
++        | G::ShuffleDown
++        | G::ShuffleRotateDown
++        | G::ShuffleRotateUp
++        | G::BroadcastFirst
++        | G::All
++        | G::Any => nth(a, 0),
++        G::ShuffleAndFillUp | G::ShuffleAndFillDown => {
++            let zero = k(fb, 0)?;
++            let eq0 = fb.binary(BinOp::IEqual, nth(a, 2)?, zero)?;
++            fb.select(eq0, nth(a, 0)?, nth(a, 1)?)
++        }
++        G::Sum
++        | G::Product
++        | G::Min
++        | G::Max
++        | G::And
++        | G::Or
++        | G::Xor
++        | G::PrefixInclusiveSum
++        | G::PrefixInclusiveProduct => {
++            let x = pre(fb, g, nth(a, 0)?)?;
++            post(fb, g, x)
++        }
++        G::PrefixExclusiveSum => match g.form.held {
++            Held::Float(_) => ops::fsplat(fb, g.form, 0.0),
++            _ => ops::splat(fb, g.form, 0),
++        },
++        G::PrefixExclusiveProduct => match g.form.held {
++            Held::Float(_) => ops::fsplat(fb, g.form, 1.0),
++            _ => ops::splat(fb, g.form, 1),
++        },
++        G::IsFirst => true_(fb),
++        G::Ballot => {
++            let one = k(fb, 1)?;
++            let zero = k(fb, 0)?;
++            let w = fb.select(nth(a, 0)?, one, zero)?;
++            if g.form.container() == 64 {
++                crate::lower::arith::ops::zext_word(fb, g.form, w)
++            } else {
++                Ok(w)
++            }
++        }
++        G::ActiveThreadsMask => {
++            let one = k(fb, 1)?;
++            if g.form.container() == 64 {
++                crate::lower::arith::ops::zext_word(fb, g.form, one)
++            } else {
++                Ok(one)
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/lower/simd/mod.rs b/crates/metal2vulkan/src/lower/simd/mod.rs
+index fbd0083..3bdafec 100644
+--- a/crates/metal2vulkan/src/lower/simd/mod.rs
++++ b/crates/metal2vulkan/src/lower/simd/mod.rs
+@@ -638,13 +638,8 @@ pub fn full_quads(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     }
+     if cx.profile.fields().subgroup.quad_control {
+         cx.families.simd.full_quads = true;
+-        return Ok(());
+     }
+-    Err(Unsupported::needs(
+-        Feature::SubgroupOperations,
+-        Capability::Feature(VkFeature::ShaderQuadControl),
+-    )
+-    .into())
++    Ok(())
+ }
+ 
+ /// Whether a fragment function that discards asks whether its thread is a helper and runs a group
+@@ -686,6 +681,9 @@ pub fn declare(
+     plan: &Plan,
+     modes: &mut Vec<ExecMode>,
+ ) -> BResult<Declared> {
++    if plan.simd.1 == Tier::SingleLane {
++        return Ok(Declared::default());
++    }
+     let simd = &plan.families.simd;
+     match simd.mode {
+         ReconvergenceMode::None => {}
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index 77a1af2..b907d19 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -1196,21 +1196,27 @@ impl Chains {
+             let mut v = Value::Inst(top);
+             let mut depth = 0u32;
+             while let Value::Inst(id) = v {
+-                let Some(InstKind::InsertValue { agg, val, indices }) =
+-                    body.insts.get(id).map(|i| &i.kind)
+-                else {
+-                    break;
+-                };
+-                m.tick(1)?;
+-                if !inserts.contains_key(&**indices) {
+-                    self.charge(
+-                        map_entry_bytes::<Box<[u32]>, (u32, Value)>() + path_bytes(indices.len()),
+-                        m,
+-                    )?;
+-                    inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
+-                }
+-                depth = depth.saturating_add(1);
+-                v = *agg;
++                match body.insts.get(id).map(|i| &i.kind) {
++                    Some(InstKind::Freeze(inner)) => {
++                        m.tick(1)?;
++                        v = *inner;
++                        continue;
++                    }
++                    Some(InstKind::InsertValue { agg, val, indices }) => {
++                        m.tick(1)?;
++                        if !inserts.contains_key(&**indices) {
++                            self.charge(
++                                map_entry_bytes::<Box<[u32]>, (u32, Value)>()
++                                    + path_bytes(indices.len()),
++                                m,
++                            )?;
++                            inserts.insert(Box::<[u32]>::from(&**indices), (depth, *val));
++                        }
++                        depth = depth.saturating_add(1);
++                        v = *agg;
++                    }
++                    _ => break,
++                }
+             }
+             self.read.insert(top, Chain { inserts, base: v });
+         }
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+index 756dd92..870bb11 100644
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -969,10 +969,13 @@ fn pointer_bits(cx: &mut Cx<'_>, m: &mut Meter) -> Result<Bits, Error> {
+ /// that leaves; the set is charged to the ledger, which [`verify`] returns.
+ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<InstId>, Error> {
+     let types = cx.e.module.types();
+-    // An `insertvalue` or a `phi` of an aggregate that holds a pointer.
++    // An `insertvalue`, `freeze`, or `phi` of an aggregate that holds a pointer.
+     let builds = |v: Value| match v {
+         Value::Inst(c) => body.insts.get(c).is_some_and(|i| {
+-            matches!(i.kind, InstKind::InsertValue { .. } | InstKind::Phi { .. })
++            matches!(
++                i.kind,
++                InstKind::InsertValue { .. } | InstKind::Phi { .. } | InstKind::Freeze(_)
++            )
+                 && types.get(i.ty).is_some_and(Type::is_aggregate)
+                 && types.holds_pointer(i.ty)
+         }),
+@@ -985,7 +988,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     for (_, inst) in body.insts.iter() {
+         m.tick(1)?;
+         let keeps = |v: Value| match &inst.kind {
+-            InstKind::ExtractValue { agg, .. } | InstKind::InsertValue { agg, .. } => *agg == v,
++            InstKind::ExtractValue { agg, .. }
++            | InstKind::InsertValue { agg, .. }
++            | InstKind::Freeze(agg) => *agg == v,
+             // A `phi` of an aggregate that holds a pointer is itself such an aggregate.
+             InstKind::Phi { .. } => true,
+             _ => false,
+@@ -1005,7 +1010,9 @@ fn held_insertions(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<BTreeSet<I
+     while let Some(c) = work.pop() {
+         m.tick(1)?;
+         let (agg, incoming) = match body.insts.get(c).map(|i| &i.kind) {
+-            Some(InstKind::InsertValue { agg, .. }) => (Some(*agg), &[][..]),
++            Some(InstKind::InsertValue { agg, .. } | InstKind::Freeze(agg)) => {
++                (Some(*agg), &[][..])
++            }
+             Some(InstKind::Phi { incoming, .. }) => (None, &incoming[..]),
+             _ => (None, &[][..]),
+         };

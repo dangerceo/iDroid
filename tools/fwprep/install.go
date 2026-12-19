@@ -52,8 +52,9 @@ type firmwareSet struct {
 }
 
 const (
-	phoneDevice = "iPhone14,7"
-	macDevice   = "MacBookAir10,1"
+	phoneDevice  = "iPhone14,7"
+	macDevice    = "MacBookAir10,1"
+	visionDevice = "RealityDevice14,1"
 )
 
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
@@ -64,6 +65,8 @@ var firmwares = map[string]firmwareSet{
 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208},
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
 	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j310ap.im4p", 40079},
+	// Apple Vision Pro (N301AP, T8112): visionOS 27.2.1 (24N124), shared cache on System volume.
+	visionDevice: {13021336589, "141-17569-169.dmg.aea", 12348030976, "", 0, "", 0, "DeviceTree.n301ap.im4p", 47079},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the

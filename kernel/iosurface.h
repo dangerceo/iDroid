@@ -81,6 +81,7 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // A locked pixel range already mapped by this process. Unlike pages_for_gpu
 // this is a CPU write, and must not mark the surface as GPU-backed.
 bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at);
+bool held_for_shared_texture(uint32_t id, bool exporting);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);

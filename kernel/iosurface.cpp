@@ -61,6 +61,7 @@ struct Surface {
   // again until the GPU's host uses it no more.
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
+  bool shared_tex;
   uint64_t ram_at, ram_len;
 };
 
@@ -325,6 +326,38 @@ bool oss_parse_set_value(const uint8_t* buf, size_t len, std::vector<KvEntry>& u
     return !updates.empty();
   }
   return false;
+}
+
+// Parse IOSurface createSurface OSSerializeBinary creation dictionary so
+// IOSurfaceCopyValue(surface, kIOSurfaceCreationProperties) ("CreationProperties")
+// returns the creation OSDictionary (used by MTLSharedTextureHandle for kMetalRegistryID),
+// while also exposing non-"IOSurface*" custom keys at top level.
+bool oss_parse_creation_properties(const uint8_t* buf, size_t len, std::vector<KvEntry>& entries) {
+  entries.clear();
+  if (len < 8) return false;
+  uint32_t magic = 0;
+  memcpy(&magic, buf, 4);
+  if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
+  size_t off = 4;
+  std::vector<OssVal> objs;
+  OssVal root;
+  bool root_end = false;
+  if (!oss_decode_one(buf, len, off, 0, objs, root, &root_end)) return false;
+  const OssVal* dict = nullptr;
+  if (root.type == 1) {
+    dict = &root;
+  } else if (root.type == 2 && root.items.size() == 1 && root.items[0].type == 1) {
+    dict = &root.items[0];
+  }
+  if (!dict || dict->items.empty() || dict->items.size() > 4096) return false;
+  entries.push_back({"CreationProperties", oss_serialize_standalone(*dict)});
+  for (size_t i = 0; i + 1 < dict->items.size(); i += 2) {
+    std::string key;
+    if (oss_as_key(dict->items[i], key) && key.rfind("IOSurface", 0) != 0 && key != "CreationProperties") {
+      entries.push_back({std::move(key), oss_serialize_standalone(dict->items[i + 1])});
+    }
+  }
+  return true;
 }
 
 // Serialize all surface attachments as an OSSerializeBinary OSDictionary.
@@ -724,14 +757,14 @@ void unpin_local(uint32_t id) {
 }
 
 void drop_global(uint32_t id) {
-  bool gone = false, in_ram = false, on_gpu = false;
+  bool gone = false, in_ram = false, on_gpu = false, shared_tex = false;
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
+      in_ram = s->in_ram, on_gpu = s->on_gpu, shared_tex = s->shared_tex, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
       else s->used = false;
     }
@@ -746,6 +779,7 @@ void drop_global(uint32_t id) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
+    if (shared_tex) gpu::surface_gone(id);
     return;
   }
   // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
@@ -754,6 +788,8 @@ void drop_global(uint32_t id) {
     logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
          id, (unsigned long long)ram_len);
     return;
+  } else if (shared_tex && !on_gpu) {
+    gpu::surface_gone(id);
   }
   // Its memory back to the system, and zeros for the surface that takes the part next.
   int fd = -1;
@@ -1244,7 +1280,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           if (!s.used) {
             id = g->next_id++;
             if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            s = {true, id, 1, p, in_ram, false, false, false, ram_at, ram_len};
             break;
           }
       }
@@ -1262,6 +1298,19 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
       word(l, kStSeed)->store(1);
+      if (!struct_in.empty()) {
+        std::vector<KvEntry> init_kv;
+        if (oss_parse_creation_properties(reinterpret_cast<const uint8_t*>(struct_in.data()),
+                                          struct_in.size(), init_kv)) {
+          SurfacePin pin(id);
+          if (pin.pinned && pin.state_addr) {
+            shm::Hold kh(kv_lock_for(id));
+            std::vector<uint8_t> dict_blob;
+            oss_build_dict(init_kv, dict_blob);
+            if (kv_save(id, init_kv)) pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
+          }
+        }
+      }
       reply(p, id, l, struct_out);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
@@ -1529,6 +1578,18 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   word(l, kStOnGpu)->store(1);
   *at = l.ram_at + kStatePage;
   *pages_length = l.len - kStatePage;
+  return true;
+}
+
+bool held_for_shared_texture(uint32_t id, bool exporting) {
+  Local l;
+  if (!local(id, &l)) return false;
+  if (exporting) {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (!s) return false;
+    s->shared_tex = true;
+  }
   return true;
 }
 

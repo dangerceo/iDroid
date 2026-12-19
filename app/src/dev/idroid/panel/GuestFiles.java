@@ -40,10 +40,14 @@ final class GuestFiles {
             return;
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
+            if (device == Device.VISION) MicLink.prepare(c, root.getParentFile());
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root, false);
+            if (device == Device.VISION) shallowFramebuffer(root);
+            if (device == Device.VISION) timeZone(root, device);
             registry(c, root);
+            if (device == Device.VISION && enableCamera) camera(c, root);
             return;
         }
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
@@ -74,6 +78,15 @@ final class GuestFiles {
         File staging = new File(c.getFilesDir(), "camera-provider");
         if (copyCached(c, "assets/camera/", staging) == 0) return;
         try {
+            if (Device.current(c) == Device.VISION) {
+                File provider = new File(staging, "ISP.mediacapture");
+                if (provider.isFile()) {
+                    int platform = Gpu.machoPlatform(new File(root, "sbin/launchd"), 11);
+                    byte[] raw = java.nio.file.Files.readAllBytes(provider.toPath());
+                    byte[] stamped = Gpu.stampMachOPlatform(raw, platform);
+                    if (stamped != raw) java.nio.file.Files.write(provider.toPath(), stamped);
+                }
+            }
             // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
             c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()

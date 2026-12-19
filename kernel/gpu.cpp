@@ -45,6 +45,7 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 
 // ---- the two interfaces, as their clients speak them ---------------------------------------------
 //
@@ -66,6 +67,8 @@ constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
 constexpr uint32_t kRgfxSelSurfaceBlock = 0x109;
+constexpr uint32_t kRgfxSelSharedTextureExport = 23;
+constexpr uint32_t kRgfxSelSharedTextureImport = 24;
 constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
 constexpr uint32_t kRgfxWireVersion = 3;
 constexpr uint64_t kRgfxAllocationsOffset = 4ull << 20;
@@ -570,6 +573,26 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (g_opens == 0) return kIOReturnNotOpen;
   }
   if (bad_args) return kIOReturnBadArgument;
+  if (op == gpulink::kMethod && selector == kRgfxSelSharedTextureExport) {
+    if (require_open) {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (g_opens == 0) return kIOReturnNotOpen;
+    }
+    if (in.size() != 3 || out.size() != 1 || !struct_in.empty() || in[2] > UINT32_MAX)
+      return kIOReturnBadArgument;
+    if (!iosurface::held_for_shared_texture(static_cast<uint32_t>(in[2]), true))
+      return kIOReturnNotFound;
+  }
+  if (op == gpulink::kMethod && selector == kRgfxSelSharedTextureImport) {
+    if (require_open) {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (g_opens == 0) return kIOReturnNotOpen;
+    }
+    if (in.size() != 4 || out.size() != 1 || !struct_in.empty() || in[3] > UINT32_MAX)
+      return kIOReturnBadArgument;
+    if (!iosurface::held_for_shared_texture(static_cast<uint32_t>(in[3]), false))
+      return kIOReturnNotFound;
+  }
   if (need_surface_prep) {
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.

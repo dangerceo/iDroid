@@ -219,6 +219,9 @@ final class Kernel {
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
+        } else if (device == Device.VISION) {
+            cmd.add("--touch-rotate");
+            cmd.add("0");
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
@@ -877,6 +880,7 @@ final class Kernel {
         Device d = Device.current(c);
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;
+        if (d == Device.VISION) return "F2LXJ0NNN301";
         return DEFAULT_SERIAL;
     }
 

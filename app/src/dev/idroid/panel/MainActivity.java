@@ -49,6 +49,7 @@ public final class MainActivity extends Activity {
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
+    private GearVrView gearVrView;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
     private HomeReady homeReady;
@@ -349,6 +350,8 @@ public final class MainActivity extends Activity {
             syncMacDisplay();
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        } else if (device == Device.VISION) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         } else {
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
@@ -385,6 +388,12 @@ public final class MainActivity extends Activity {
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        if (device == Device.VISION && getSharedPreferences("vision", MODE_PRIVATE).getBoolean("stereo_sbs", false)) {
+            gearVrView = new GearVrView(this, panel);
+            root.addView(gearVrView, new android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        }
         performance = new PerformanceOverlay(this, panel);
         android.widget.FrameLayout.LayoutParams overlayParams = new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -397,7 +406,7 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
-        if (!watch) Installer.recover(this);
+        if (!watch && device != Device.VISION) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         if (device == Device.PHONE) {
             quickActions = new GuestQuickActions(this, panel);
@@ -452,7 +461,7 @@ public final class MainActivity extends Activity {
      * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
      */
     private void backUnseen() {
-        if (mac || !panel.showsIos()) {
+        if (mac || !panel.showsIos() || Device.current(this) == Device.VISION) {
             backWithoutGesture();
             return;
         }
@@ -502,7 +511,7 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onBackStarted(BackEvent e) {
                         // The left edge alone is iOS's; macOS uses Android back directly.
-                        fromLeft = !mac && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
+                        fromLeft = !mac && Device.current(MainActivity.this) != Device.VISION && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
                         float[] at = inPanel(e);
                         following = fromLeft && panel.backStart(at[0], at[1]);
                     }
@@ -944,6 +953,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (gearVrView != null) gearVrView.onResume();
         if (!isFinishing() && (AppLanguage.needsRefresh(this)
                 || appliedThemeMode != ThemePrefs.mode(this))) {
             if (pendingQuickActions) {
@@ -1355,6 +1365,7 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();
         volumeKeys.cancel();
+        if (gearVrView != null) gearVrView.onPause();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);

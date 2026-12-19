@@ -47,6 +47,13 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.Chmod(filepath.Join(v, "tmp"), 0o777|os.ModeSticky); err != nil {
 		return err
 	}
+	ptmp := filepath.Join(root, "private/tmp")
+	if err := os.MkdirAll(ptmp, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(ptmp, 0o777|os.ModeSticky); err != nil {
+		return err
+	}
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
 		return err
 	}
@@ -132,7 +139,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	if err := patchVisionBinaries(root); err != nil {
+		return err
+	}
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root) || isVision(root))
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -465,6 +475,11 @@ func markMigrated(root, v string) error {
 // directory, not in the image: the image is what a raw read of the disk sees, which is what
 // the boot-time fsck checks.
 func makeDisk(root, ikernel string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	root = absRoot
 	disks := filepath.Join(filepath.Dir(root), "disks")
 	image := filepath.Join(disks, "disk0s1")
 	if info, err := os.Stat(image); err == nil && info.Size() > 0 {

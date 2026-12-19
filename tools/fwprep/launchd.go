@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v33\n"
+const launchdPruneVersion = "p1-2-v33-vision8\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -367,6 +367,10 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.deviceaccessd",
 	"com.apple.healthd",
 	"com.apple.accessoryd",
+	"com.apple.cameracaptured",
+	"com.apple.biometrickitd.oyster",
+	"com.apple.polarisd",
+	"com.apple.flickermodecontrolhost",
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
@@ -443,6 +447,7 @@ var launchdStartupLabels = map[string]bool{
 // clients spin-loop or stall backboardd if disabled or deferred.
 var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.SpringBoard":                    true,
+	"com.apple.SurfBoard":                      true,
 	"com.apple.backboardd":                     true,
 	"com.apple.runningboardd":                  true,
 	"com.apple.logd":                           true,
@@ -622,13 +627,14 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
-	pruneLaunchdDocFor(doc, watch)
-	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
+	vision := isVision(root)
+	pruneLaunchdDocFor(doc, watch || vision)
+	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && !vision && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch && !vision {
 		ownJobs(root, lds)
 	}
 
@@ -693,8 +699,46 @@ func productName(root string) string {
 // isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
 func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
+// isVision says whether the root's firmware is visionOS (SystemVersion.plist's ProductName).
+func isVision(root string) bool { return productName(root) == "xrOS" }
+
 // isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
 func isMac(root string) bool { return productName(root) == "macOS" }
+
+var visionDisabledLabels = []string{
+	"com.apple.realitycoprocessorloaderd",
+	"com.apple.ve.cvcalibrationd",
+	"com.apple.cvcalibrationd",
+	"com.apple.cvcalibration_postfactoryfix",
+	"com.apple.realitycamerad",
+	"com.apple.realityenrolld",
+	"com.apple.applevisioncamerad",
+	"com.apple.personacamerad",
+	"com.apple.applecamerad",
+	"com.apple.appleh13camerad",
+	"com.apple.arkitd",
+	"com.apple.arkitd_objecttracking",
+	"com.apple.displaycompensationd",
+	"com.apple.aned",
+	"com.apple.biomesyncd",
+	"com.apple.preboardservice",
+	"com.apple.preboardservice_v2",
+	"com.apple.purplebuddy.budd",
+	"com.apple.healthlited",
+	"com.apple.homed",
+	"com.apple.spotlight.IndexAgent",
+	"com.apple.uarphidd",
+	"com.apple.makod",
+	"com.apple.chronod",
+	"com.apple.duetexpertd",
+	"com.apple.siriactionsd",
+	"com.apple.intelligenceflowd",
+	"com.apple.intelligencecontextd",
+	"com.apple.generativeexperiencesd",
+	"com.apple.ContextService",
+	"com.apple.soundanalysisd",
+	"com.apple.userexperiencemanagerd",
+}
 
 // disabledLabels are the labels disabled on the root's kind of device.
 func disabledLabels(watch bool) []string {
@@ -708,6 +752,7 @@ func disabledLabels(watch bool) []string {
 		}
 	}
 	out = append(out, watchDisabledLabels...)
+	out = append(out, visionDisabledLabels...)
 	return append(out, accountServiceLabels...)
 }
 
@@ -725,11 +770,14 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
+			if launchdCoreKeepLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
 			if disabled[label] {
 				delete(lds, key)
+				continue
+			}
+			if launchdEagerLabels[label] {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
@@ -797,7 +845,7 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
-	if isWatch(root) {
+	if isWatch(root) || isVision(root) {
 		return nil // iDroid's daemons are built for the phone's system
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
@@ -947,7 +995,7 @@ func jobCmd(args []string) (result error) {
 	}
 	// Before what may fail and end this, too: the list of the daemons tweaks ask for is made
 	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
-	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root) && !isVision(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has
@@ -979,6 +1027,9 @@ func jobCmd(args []string) (result error) {
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
+	}
+	if err := patchVisionBinaries(*root); err != nil {
+		return err
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))

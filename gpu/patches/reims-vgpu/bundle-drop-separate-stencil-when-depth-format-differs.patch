@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dennis Aleynikov <daleynikov@gmail.com>
+Date: Thu, 17 Dec 2026 22:50:54 -0800
+Subject: [PATCH] bundle: drop separate stencil when depth format differs
+
+Clear stencil_pixel_format on render/mesh pipeline descriptors when a
+distinct depth format is bound and cannot be combined as a single
+Vulkan depth-stencil attachment (e.g. non-Depth32Float combinations
+seen on visionOS 27.2.1).
+
+Upstream-Status: Pending
+Signed-off-by: Dennis Aleynikov <daleynikov@gmail.com>
+---
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm	2026-12-16 11:43:18
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm	2026-12-17 11:37:13
+@@ -396,6 +396,10 @@
+ 
+ 	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
+ 	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);
++	if (p.depth_pixel_format != 0 && p.stencil_pixel_format != 0 &&
++	    p.depth_pixel_format != p.stencil_pixel_format) {
++		p.stencil_pixel_format = 0;
++	}
+ 
+ 	uint32_t flags = 0;
+ 	if (descriptor.isAlphaToCoverageEnabled)
+@@ -637,6 +641,10 @@
+ 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
+ 	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
+ 	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);
++	if (p.depth_pixel_format != 0 && p.stencil_pixel_format != 0 &&
++	    p.depth_pixel_format != p.stencil_pixel_format) {
++		p.stencil_pixel_format = 0;
++	}
+ 
+ 	uint32_t flags = 0;
+ 	if (descriptor.isAlphaToCoverageEnabled)
+--- a/guest/bundle/src/RgfxCommandObjects.mm	2026-12-16 11:43:18
++++ b/guest/bundle/src/RgfxCommandObjects.mm	2026-12-17 11:46:47
+@@ -474,8 +474,12 @@
+ 	}
+ 	note(d.depthAttachment.texture);
+ 	note(d.depthAttachment.resolveTexture);
+-	note(d.stencilAttachment.texture);
+-	note(d.stencilAttachment.resolveTexture);
++	if (d.depthAttachment.texture == nil ||
++	    (d.stencilAttachment.texture == d.depthAttachment.texture &&
++	     d.depthAttachment.texture.pixelFormat == d.stencilAttachment.texture.pixelFormat)) {
++		note(d.stencilAttachment.texture);
++		note(d.stencilAttachment.resolveTexture);
++	}
+ }
+ 
+ /// The sample positions `d` holds (setSamplePositions:count:), as the pass's record carries them;
+@@ -629,11 +633,14 @@
+ 		desc->depth.resolve_level = static_cast<uint32_t>(dep.resolveLevel);
+ 		desc->depth.resolve_slice = static_cast<uint32_t>(dep.resolveSlice);
+ 		desc->depth.resolve_depth_plane = static_cast<uint32_t>(dep.resolveDepthPlane);
+-		desc->depth.depth_resolve_filter = static_cast<uint32_t>(dep.depthResolveFilter);
++		desc->depth.depth_resolve_filter = 0; /* Sample0: Turnip Adreno 6xx supports VK_RESOLVE_MODE_SAMPLE_ZERO_BIT only */
+ 	}
+ 
+ 	MTLRenderPassStencilAttachmentDescriptor *st = d.stencilAttachment;
+-	if (rgfxId(st.texture) != 0) {
++	if (rgfxId(st.texture) != 0 &&
++	    (rgfxId(dep.texture) == 0 ||
++	     (rgfxId(st.texture) == rgfxId(dep.texture) &&
++	      dep.texture.pixelFormat == st.texture.pixelFormat))) {
+ 		desc->stencil.texture_obj_id = rgfxId(st.texture);
+ 		desc->stencil.resolve_texture_obj_id = rgfxId(st.resolveTexture);
+ 		desc->stencil.load_action = static_cast<uint32_t>(st.loadAction);
+@@ -645,7 +652,7 @@
+ 		desc->stencil.resolve_level = static_cast<uint32_t>(st.resolveLevel);
+ 		desc->stencil.resolve_slice = static_cast<uint32_t>(st.resolveSlice);
+ 		desc->stencil.resolve_depth_plane = static_cast<uint32_t>(st.resolveDepthPlane);
+-		desc->stencil.stencil_resolve_filter = static_cast<uint32_t>(st.stencilResolveFilter);
++		desc->stencil.stencil_resolve_filter = 0;
+ 		desc->stencil.clear_stencil = static_cast<uint32_t>(st.clearStencil);
+ 	}
+ 

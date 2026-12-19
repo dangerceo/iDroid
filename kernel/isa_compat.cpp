@@ -19,6 +19,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "memobj.h"
 #include "pacga.h"
 #include "plain_forms.h"
 #include "vm.h"
@@ -381,6 +382,192 @@ bool emulate(ucontext_t* uc) {
   // Another thread may have rewritten a shared-cache PACGA to its stub after this thread trapped.
   if (g_generic_pac && g_pacga_stubs && loader::is_pacga_branch(m.pc, insn)) return true;
   return rewritten_meanwhile(m.pc);
+}
+
+namespace {
+
+Lock g_unaligned_lock;
+
+uint64_t size_mask(unsigned size) {
+  return size >= 8 ? ~0ULL : ((1ULL << (size * 8)) - 1ULL);
+}
+
+int64_t sign_extend(uint64_t val, unsigned size) {
+  unsigned bits = size * 8;
+  uint64_t sign = 1ULL << (bits - 1);
+  return static_cast<int64_t>((val ^ sign) - sign);
+}
+
+bool probe_readable(uint64_t addr, unsigned size) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  uint64_t probe = 0;
+  iovec local{&probe, size};
+  iovec remote{reinterpret_cast<void*>(addr), size};
+  const int saved = errno;
+  const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  errno = saved;
+  return n == static_cast<ssize_t>(size);
+}
+
+bool check_writable(uint64_t addr, unsigned size) {
+  memobj::Region r{};
+  return memobj::region(addr, &r) && r.lo <= addr && r.hi >= addr + size && (r.prot & PROT_WRITE);
+}
+
+uint64_t atomic_load_unaligned(uint64_t addr, unsigned size) {
+  uint64_t val = 0;
+  if (((addr & 15) + size) <= 16) {
+    uint64_t base = addr & ~15ULL;
+    unsigned off = static_cast<unsigned>(addr & 15);
+    uint64_t q[2];
+    asm volatile("ldaxp %0, %1, [%2]\n\tclrex" : "=&r"(q[0]), "=&r"(q[1]) : "r"(base) : "memory");
+    memcpy(&val, reinterpret_cast<const uint8_t*>(q) + off, size);
+  } else {
+    Hold hold(g_unaligned_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy(&val, reinterpret_cast<const void*>(addr), size);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  }
+  return val;
+}
+
+template <typename Fn>
+void atomic_rmw_unaligned(uint64_t addr, unsigned size, Fn&& fn) {
+  if (((addr & 15) + size) <= 16) {
+    uint64_t base = addr & ~15ULL;
+    unsigned off = static_cast<unsigned>(addr & 15);
+    for (;;) {
+      uint64_t q[2];
+      asm volatile("ldaxp %0, %1, [%2]" : "=&r"(q[0]), "=&r"(q[1]) : "r"(base) : "memory");
+      uint64_t old = 0;
+      memcpy(&old, reinterpret_cast<const uint8_t*>(q) + off, size);
+      uint64_t next = old;
+      if (!fn(old, next)) {
+        asm volatile("clrex" ::: "memory");
+        return;
+      }
+      memcpy(reinterpret_cast<uint8_t*>(q) + off, &next, size);
+      uint32_t status = 1;
+      asm volatile("stlxp %w0, %1, %2, [%3]" : "=&r"(status) : "r"(q[0]), "r"(q[1]), "r"(base) : "memory");
+      if (status == 0) return;
+    }
+  } else {
+    Hold hold(g_unaligned_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t old = 0;
+    memcpy(&old, reinterpret_cast<const void*>(addr), size);
+    uint64_t next = old;
+    if (fn(old, next)) {
+      memcpy(reinterpret_cast<void*>(addr), &next, size);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  }
+}
+
+}  // namespace
+
+bool emulate_unaligned_atomic(ucontext_t* uc) {
+  auto& m = uc->uc_mcontext;
+  uint32_t insn = 0;
+  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+
+  const unsigned rn = (insn >> 5) & 31;
+  const unsigned rt = insn & 31;
+  const uint64_t base = (rn == 31) ? m.sp : m.regs[rn];
+
+  // 1. STLR / STLLR / LDAR / LDLAR / LDAPR
+  const uint32_t ord_op = insn & 0x3ffffc00u;
+  if (ord_op == 0x089ffc00u || ord_op == 0x089f7c00u) {
+    const unsigned size = 1u << (insn >> 30);
+    if ((base & (size - 1)) == 0 || !probe_readable(base, size) || !check_writable(base, size)) return false;
+    const uint64_t val = (rt == 31 ? 0 : m.regs[rt]) & size_mask(size);
+    atomic_rmw_unaligned(base, size, [val](uint64_t, uint64_t& next) { next = val; return true; });
+    m.pc += 4;
+    return true;
+  }
+  if (ord_op == 0x08dffc00u || ord_op == 0x08df7c00u || ord_op == 0x38bfc000u) {
+    const unsigned size = 1u << (insn >> 30);
+    if ((base & (size - 1)) == 0 || !probe_readable(base, size)) return false;
+    const uint64_t val = atomic_load_unaligned(base, size);
+    if (rt != 31) m.regs[rt] = val;
+    m.pc += 4;
+    return true;
+  }
+
+  // 2. Unscaled STLUR / LDAPUR* (FEAT_LRCPC2)
+  if ((insn & 0x3f200c00u) == 0x19000000u) {
+    const unsigned size_code = insn >> 30;
+    const unsigned size = 1u << size_code;
+    const unsigned opc = (insn >> 22) & 3;
+    const int64_t imm9 = static_cast<int32_t>(insn << 11) >> 23;
+    const uint64_t addr = base + imm9;
+    if ((addr & (size - 1)) == 0 || !probe_readable(addr, size)) return false;
+    if (opc == 0) {
+      if (!check_writable(addr, size)) return false;
+      const uint64_t val = (rt == 31 ? 0 : m.regs[rt]) & size_mask(size);
+      atomic_rmw_unaligned(addr, size, [val](uint64_t, uint64_t& next) { next = val; return true; });
+    } else {
+      uint64_t val = atomic_load_unaligned(addr, size);
+      if (opc == 2 && size_code <= 2) val = static_cast<uint64_t>(sign_extend(val, size));
+      else if (opc == 3 && size_code <= 1) val = static_cast<uint32_t>(sign_extend(val, size));
+      else if (opc != 1) return false;
+      if (rt != 31) m.regs[rt] = val;
+    }
+    m.pc += 4;
+    return true;
+  }
+
+  // 3. LSE CAS / CASA / CASL / CASAL / CASB / CASH
+  if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
+    const unsigned size = 1u << (insn >> 30);
+    if ((base & (size - 1)) == 0 || !probe_readable(base, size) || !check_writable(base, size)) return false;
+    const unsigned rs = (insn >> 16) & 31;
+    const uint64_t mask = size_mask(size);
+    const uint64_t expected = (rs == 31 ? 0 : m.regs[rs]) & mask;
+    const uint64_t desired = (rt == 31 ? 0 : m.regs[rt]) & mask;
+    uint64_t old_val = 0;
+    atomic_rmw_unaligned(base, size, [&](uint64_t old, uint64_t& next) {
+      old_val = old;
+      if (old != expected) return false;
+      next = desired;
+      return true;
+    });
+    if (rs != 31) m.regs[rs] = old_val;
+    m.pc += 4;
+    return true;
+  }
+
+  // 4. LSE Atomic memory ops (LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP)
+  if ((insn & 0x3f200c00u) == 0x38200000u) {
+    const unsigned size = 1u << (insn >> 30);
+    const unsigned opc = (insn >> 12) & 15;
+    if (opc > 8 || (base & (size - 1)) == 0 || !probe_readable(base, size) || !check_writable(base, size)) return false;
+    const unsigned rs = (insn >> 16) & 31;
+    const uint64_t mask = size_mask(size);
+    const uint64_t s = (rs == 31 ? 0 : m.regs[rs]) & mask;
+    uint64_t old_val = 0;
+    atomic_rmw_unaligned(base, size, [&](uint64_t old, uint64_t& next) {
+      old_val = old;
+      switch (opc) {
+        case 0: next = (old + s) & mask; break;
+        case 1: next = old & ~s; break;
+        case 2: next = old ^ s; break;
+        case 3: next = old | s; break;
+        case 4: next = (sign_extend(old, size) > sign_extend(s, size)) ? old : s; break;
+        case 5: next = (sign_extend(old, size) < sign_extend(s, size)) ? old : s; break;
+        case 6: next = (old > s) ? old : s; break;
+        case 7: next = (old < s) ? old : s; break;
+        case 8: next = s; break;
+        default: return false;
+      }
+      return true;
+    });
+    if (rt != 31) m.regs[rt] = old_val;
+    m.pc += 4;
+    return true;
+  }
+
+  return false;
 }
 
 }  // namespace idroid::isa_compat
